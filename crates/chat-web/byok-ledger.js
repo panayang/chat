@@ -1,5 +1,5 @@
-// Experimental browser-profile reservation ledger. No prompts, credentials,
-// conversation identifiers, or provider responses are stored here.
+// Experimental browser-profile BYOK ledger with optional non-blocking USD limit
+// and automatic Pricing::estimate_microusd settlement. No prompts, keys, or responses stored here.
 const DB = 'chat-byok-ledger-v1';
 const STORE = 'ledger';
 const KEY = 'state';
@@ -83,8 +83,46 @@ export async function inspect() {
   return transaction('readonly', state => ({...state, reserved: validate(state)}));
 }
 
-// Configuration may reduce the limit below the current committed amount; in
-// that case all new reservations are rejected until the user resolves it.
+// Configure an optional global limit (null disables hard spend limit).
+export async function setLimit(limitOrNull) {
+  if (!(limitOrNull === null || amount(limitOrNull))) throw new Error('invalid amount');
+  return transaction('readwrite', state => { state.limit = limitOrNull; });
+}
+
+// Check optional global limit without reserving a blocking hold when limit is null.
+export async function checkAllowed(estimatedMicrousd) {
+  if (!amount(estimatedMicrousd)) throw new Error('invalid amount');
+  return transaction('readonly', state => {
+    const reserved = validate(state);
+    if (state.limit !== null && (!total(state.spent + reserved + estimatedMicrousd) || state.spent + reserved + estimatedMicrousd > state.limit)) {
+      throw new Error('budget limit exceeded');
+    }
+    return true;
+  });
+}
+
+// Record and auto-settle a completed BYOK call calculated from TOML model pricing.
+export async function recordSpend(id, task, actual) {
+  if (!validId(id) || !taskValid(task) || !amount(actual)) throw new Error('invalid spend');
+  return navigator.locks.request(`chat-byok-${id}`, {ifAvailable:true}, async lock => {
+    if (!lock) throw new Error('request active');
+    return transaction('readwrite', state => {
+      const previous = state.settled.find(item => item.id === id);
+      if (previous) { if (previous.actual !== actual) throw new Error('conflicting settlement'); return; }
+      const pendingIndex = state.pending.findIndex(item => item.id === id);
+      if (pendingIndex >= 0) state.pending.splice(pendingIndex, 1);
+      if (state.settled.length + state.pending.length >= MAX_ITEMS) {
+        // Retain recent aggregate spent while pruning oldest settled items if log saturates.
+        const oldest = state.settled.shift();
+        if (oldest) state.settled.push({ id: crypto.randomUUID(), actual: oldest.actual });
+      }
+      if (!total(state.spent + actual)) throw new Error('invalid settlement');
+      state.spent += actual;
+      state.settled.push({id, actual});
+    });
+  });
+}
+
 export async function configure(limit, text, summary) {
   if (!amount(limit) || !positive(text) || !positive(summary)) throw new Error('invalid amount');
   return transaction('readwrite', state => { state.limit = limit; state.text = text; state.summary = summary; });
@@ -122,8 +160,6 @@ export async function begin(id, task, expectedLimit, expectedMaximum) {
   });
 }
 
-// Call after network waiting ends, including cancellation or failure. A
-// released lock does not prove that the supplier has stopped charging.
 export async function end(id) {
   const lease = leases.get(id);
   if (!lease) return;
@@ -132,8 +168,6 @@ export async function end(id) {
   await lease.done;
 }
 
-// Settlement is explicit, never automatic. The lock prevents a cooperating
-// tab from settling a request while another tab is still awaiting it.
 export async function settle(id, actual) {
   if (!validId(id) || !amount(actual) || !globalThis.isSecureContext || !navigator.locks) throw new Error('invalid settlement');
   return navigator.locks.request(`chat-byok-${id}`, {ifAvailable:true}, async lock => {

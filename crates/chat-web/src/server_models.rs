@@ -35,7 +35,10 @@ pub(crate) fn parse_quotes(value: &Value) -> Result<Vec<Quote>, ()> {
                 .ok_or(())?;
             if !seen.insert(usage.to_owned())
                 || item.get("capability").and_then(Value::as_str) != Some("chat")
-                || item.get("settlement").and_then(Value::as_str) != Some("manual")
+                || !matches!(
+                    item.get("settlement").and_then(Value::as_str),
+                    Some("auto" | "manual")
+                )
             {
                 return Err(());
             }
@@ -72,13 +75,13 @@ pub(crate) fn parse_quotes(value: &Value) -> Result<Vec<Quote>, ()> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Balance {
-    limit: i64,
-    spent: i64,
-    reserved: i64,
+pub(crate) struct Balance {
+    pub(crate) limit: i64,
+    pub(crate) spent: i64,
+    pub(crate) reserved: i64,
 }
 
-fn parse_balance(value: &Value) -> Result<Balance, ()> {
+pub(crate) fn parse_balance(value: &Value) -> Result<Balance, ()> {
     let amount = |key| {
         value
             .get(key)
@@ -93,7 +96,7 @@ fn parse_balance(value: &Value) -> Result<Balance, ()> {
     })
 }
 
-fn parse_budget(value: &Value) -> Result<(Balance, Balance), ()> {
+pub(crate) fn parse_budget(value: &Value) -> Result<(Balance, Balance), ()> {
     Ok((
         parse_balance(value.get("service").ok_or(())?)?,
         parse_balance(value.get("user").ok_or(())?)?,
@@ -193,8 +196,8 @@ mod ui {
         let pending_page = RwSignal::new(None::<PendingPage>);
         let page_owner = RwSignal::new(None::<Uuid>);
         view! {
-            <details class="skills">
-                <summary>{move || if chinese.get() { "服务器模型与额度（实验性）" } else { "Server models and reservations (experimental)" }}</summary>
+            <section class="panel-card">
+                <h3 class="panel-title">{move || if chinese.get() { "服务器模型与额度" } else { "Server models and budgets" }}</h3>
                 <p class="subtle">{move || if chinese.get() { "显示服务器文本用途及每次请求的预留金额；服务器文本聊天使用独立面板。报价可能变化，须在发送前重新确认。" } else { "Shows server text usages and per-request reservation; server text chat uses a separate panel. Quotes may change and must be reconfirmed before sending." }}</p>
                 <button disabled=move || pending.get() || !signed_in.get() on:click=move |_| {
                     let Some(current) = session.get_value() else { return; };
@@ -270,7 +273,7 @@ mod ui {
                     if active { quotes.get().into_iter().map(|q| view! { <p>{format!("{} · {} ({}) · {} µUSD", q.usage, q.name, q.model_id, q.reservation_microusd)}</p> }).collect_view().into_any() } else { ().into_any() }
                 }}
                 <p role="status">{move || if signed_in.get() { message.get() } else { String::new() }}</p>
-            </details>
+            </section>
         }
     }
 }
@@ -329,6 +332,12 @@ mod tests {
     #[test]
     fn rejects_bad_or_ambiguous_quotes() {
         assert_eq!(parse_quotes(&json!({"usages":[quote()]})).unwrap().len(), 1);
+        let mut auto_quote = quote();
+        auto_quote["settlement"] = json!("auto");
+        assert_eq!(
+            parse_quotes(&json!({"usages":[auto_quote]})).unwrap().len(),
+            1
+        );
         assert!(parse_quotes(&json!({"usages":[quote(),quote()]})).is_err());
         for (key, value) in [
             ("usage", json!("bad usage")),

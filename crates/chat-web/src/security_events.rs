@@ -43,6 +43,9 @@ fn parse_events(value: &Value, before: Option<i64>) -> Result<EventPage, ()> {
                         "passkey_added"
                             | "passkey_revoked"
                             | "passkey_restored"
+                            | "piv_added"
+                            | "piv_revoked"
+                            | "piv_restored"
                             | "session_started"
                             | "session_revoked"
                             | "session_restored"
@@ -84,12 +87,18 @@ mod ui {
             ("passkey_added", true) => "添加 Passkey",
             ("passkey_revoked", true) => "撤销 Passkey",
             ("passkey_restored", true) => "恢复 Passkey",
+            ("piv_added", true) => "添加 PIV 证书",
+            ("piv_revoked", true) => "撤销 PIV 证书",
+            ("piv_restored", true) => "恢复 PIV 证书",
             ("session_started", true) => "创建会话",
             ("session_revoked", true) => "撤销会话",
             ("session_restored", true) => "恢复会话",
             ("totp_activated", true) => "启用 TOTP",
             ("account_disabled", true) => "停用账户",
             ("account_reenabled", true) => "重新启用账户",
+            ("piv_added", false) => "PIV certificate added",
+            ("piv_revoked", false) => "PIV certificate revoked",
+            ("piv_restored", false) => "PIV certificate restored",
             _ => kind,
         }
     }
@@ -110,8 +119,8 @@ mod ui {
                 status.set(String::new());
             }
         });
-        view! { <details id="security-events" class="skills">
-            <summary>{move || if chinese.get() { "账户安全事件（实验性）" } else { "Account security events (experimental)" }}</summary>
+        view! { <section id="security-events" class="panel-card">
+            <h3 class="panel-title">{move || if chinese.get() { "账户安全事件" } else { "Account security events" }}</h3>
             <p class="subtle">{move || if chinese.get() { "仅显示服务端记录的部分账户事件，按事件 ID 倒序；这不是完整安全审计。时间为 Unix 秒。" } else { "Shows only selected server-recorded account events, newest event ID first; this is not a complete security audit. Times are Unix seconds." }}</p>
             <button disabled=move || !signed_in.get() || busy.get() on:click=move |_| {
                 let Some(current)=session.get_value() else { return; }; busy.set(true); owner.set(None); page.set(None); status.set(String::new());
@@ -129,7 +138,7 @@ mod ui {
                 else { p.events.into_iter().map(|event| view! { <p>{format!("{} · {} · {}",event.id,name(&event.kind,chinese.get()),event.created)}</p> }).collect_view().into_any() }
             }).into_any() } else { ().into_any() } }}
             <p role="status">{move || if signed_in.get() { status.get() } else { String::new() }}</p>
-        </details> }
+        </section> }
     }
 }
 #[cfg(target_arch = "wasm32")]
@@ -161,6 +170,9 @@ mod tests {
         );
         assert!(parse_events(&json!({"events":[event(3)],"next_before":3}), None).is_err());
         assert!(parse_events(&json!({"events":[event(3)],"next_before":null}), Some(3)).is_err());
+        let mut piv = event(1);
+        piv["kind"] = json!("piv_added");
+        assert!(parse_events(&json!({"events":[event(3),event(2),piv],"next_before":null}), None).is_ok());
         let mut bad = event(2);
         bad["kind"] = json!("other");
         assert!(parse_events(&json!({"events":[bad],"next_before":null}), None).is_err());

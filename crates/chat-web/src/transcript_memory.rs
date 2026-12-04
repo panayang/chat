@@ -59,8 +59,8 @@ mod ui {
         let conversation = RwSignal::new(String::new());
         let message = RwSignal::new(String::new());
         let prepared = RwSignal::new(None::<Removal>);
-        view! { <details class="skills">
-            <summary>{move || if chinese.get() { "管理已索引的对话记忆" } else { "Manage indexed transcript memory" }}</summary>
+        view! { <section class="panel-card">
+            <h3 class="panel-title">{move || if chinese.get() { "管理已索引的对话记忆" } else { "Manage indexed transcript memory" }}</h3>
             <p class="subtle">{move || if chinese.get() { "删除索引不会删除原始对话；删除会使 L1 总结失效。更改仅保存在当前页面，请重新导出加密记忆以保存。" } else { "Deleting an index does not delete the original chat. Deletion invalidates the L1 summary. Changes remain in this page; export encrypted memory again to save them." }}</p>
             <label>{move || if chinese.get() { "对话" } else { "Conversation" }}
                 <select aria-label="Indexed conversation" disabled=move || disabled.get() prop:value=move || conversation.get() on:change=move |ev| { conversation.set(event_target_value(&ev)); message.set(String::new()); prepared.set(None); }>
@@ -104,7 +104,7 @@ mod ui {
                 if result.is_ok() { message.set(String::new()); if matches!(target,Target::Conversation(_)) { conversation.set(String::new()); } }
                 status.set(if result.is_ok() { "索引已删除，L1 已失效；请重新导出记忆 / Index removed and L1 invalidated; export memory again" } else { "记忆已改变或索引不存在，请重新选择 / Memory changed or index missing; select again" }.into());
             }>{move || if chinese.get() { "确认删除索引" } else { "Confirm index deletion" }}</button>
-        </details> }
+        </section> }
     }
 }
 #[cfg(target_arch = "wasm32")]

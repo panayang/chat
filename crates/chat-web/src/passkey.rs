@@ -63,7 +63,13 @@ pub(crate) async fn request(
     let id = window
         .set_timeout_with_callback_and_timeout_and_arguments_0(
             callback.as_ref().unchecked_ref(),
-            if path == "/api/generate" {
+            if path == "/api/audio/transcriptions" {
+                750_000
+            } else if path == "/api/generate"
+                || path == "/api/generate/images"
+                || path == "/api/memory/dream"
+                || path.starts_with("/api/tools/")
+            {
                 600_000
             } else {
                 30_000
@@ -111,8 +117,18 @@ pub(crate) async fn request(
     }
     let stream = response.body().ok_or(())?;
     let reader: ReadableStreamDefaultReader = stream.get_reader().dyn_into().map_err(|_| ())?;
-    let max_response = if path == "/api/generate" {
-        512 * 1024
+    let max_response = if path == "/api/generate" || path == "/api/generate/images" {
+        4 * 1024 * 1024
+    } else if path.starts_with("/api/tools/") {
+        16 * 1024 * 1024
+    } else if path == "/api/memory" {
+        8 * 1024 * 1024
+    } else if matches!(path, "/api/catalog" | "/api/skills" | "/api/memory/dream")
+        || path.starts_with("/api/memory/dream/")
+    {
+        1024 * 1024
+    } else if path.starts_with("/api/live/") || path.starts_with("/api/piv") {
+        256 * 1024
     } else if method == "POST" && path == "/api/shares/open" {
         chat_core::conversation::MAX_IMPORT_BYTES + 65_536
     } else if method == "GET" && path == "/api/shares" {
@@ -215,7 +231,7 @@ pub(crate) struct Session {
     pub(crate) token: Zeroizing<String>,
 }
 
-fn parse_session(response: &Value) -> Result<Session, ()> {
+pub(crate) fn parse_session(response: &Value) -> Result<Session, ()> {
     Ok(Session {
         id: uuid::Uuid::parse_str(field(response, "session_id")?).map_err(|_| ())?,
         token: Zeroizing::new(field(response, "session_token")?.to_owned()),
@@ -239,8 +255,8 @@ pub fn PasskeyPanel(
     let message = RwSignal::new(String::new());
     let prepared: StoredValue<Option<Prepared>, LocalStorage> = StoredValue::new_local(None);
     view! {
-      <details class="skills">
-        <summary>{move || if chinese.get() { "服务器登录（实验性）" } else { "Server sign-in (experimental)" }}</summary>
+      <section class="panel-card">
+        <h3 class="panel-title">{move || if chinese.get() { "服务器登录" } else { "Server sign-in" }}</h3>
         <p class="subtle">{move || if chinese.get() { "仅支持 chat.apich.org 的 HTTPS 同源页面；当前服务器尚未部署。登录令牌只保留在内存，服务器文本聊天位于独立面板。" } else { "Requires the HTTPS page at chat.apich.org; the server is not deployed yet. The session stays in memory; server text chat uses a separate panel." }}</p>
         <input aria-label="Username" placeholder="Username" autocomplete="username" prop:value=move || username.get() on:input=move |ev| username.set(event_target_value(&ev)) disabled=move || pending.get() || signed_in.get()/>
         <input aria-label="Password" type="password" placeholder="Password" autocomplete="current-password" prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev)) disabled=move || pending.get() || signed_in.get()/>
@@ -312,6 +328,6 @@ pub fn PasskeyPanel(
             });
         }>{move || if chinese.get() { "退出登录" } else { "Sign out" }}</button>
         <p role="status">{move || message.get()}</p>
-      </details>
+      </section>
     }
 }

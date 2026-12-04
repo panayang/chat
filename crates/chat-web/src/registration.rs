@@ -34,8 +34,8 @@ pub fn RegistrationPanel(chinese: RwSignal<bool>) -> impl IntoView {
     let message = RwSignal::new(String::new());
     let enrollment: StoredValue<Option<Enrollment>, LocalStorage> = StoredValue::new_local(None);
     view! {
-      <details class="skills">
-        <summary>{move || if chinese.get() { "邀请码注册（实验性）" } else { "Invite registration (experimental)" }}</summary>
+      <section class="panel-card">
+        <h3 class="panel-title">{move || if chinese.get() { "邀请码注册" } else { "Invite registration" }}</h3>
         <p class="subtle">{move || if chinese.get() { "注册后必须在 10 分钟内完成二次验证。刷新或关闭页面会丢失绑定令牌，可能需要管理员重新发放邀请码。服务器尚未部署，不可用于真实账户。" } else { "Complete the second factor within 10 minutes. Refreshing or closing loses the enrollment token and may require a new invite from the operator. The server is not deployed; do not use real accounts." }}</p>
         <input aria-label="New username" placeholder="Username" autocomplete="username" prop:value=move || username.get() on:input=move |ev| username.set(event_target_value(&ev)) disabled=move || pending.get() || has_account.get()/>
         <input aria-label="Invite code" type="password" placeholder="Invite" autocomplete="off" prop:value=move || invite.get() on:input=move |ev| invite.set(event_target_value(&ev)) disabled=move || pending.get() || has_account.get()/>
@@ -124,6 +124,6 @@ pub fn RegistrationPanel(chinese: RwSignal<bool>) -> impl IntoView {
             });
         }>{move || if chinese.get() { "3. 创建并绑定 Passkey" } else { "3. Create and enroll passkey" }}</button>
         <p role="status">{move || message.get()}</p>
-      </details>
+      </section>
     }
 }

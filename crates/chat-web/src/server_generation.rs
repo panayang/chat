@@ -8,10 +8,18 @@ pub(crate) fn parse_response(value: &Value, request: Uuid, reservation: i64) -> 
         .and_then(Value::as_str)
         .and_then(|v| Uuid::parse_str(v).ok())
         != Some(request)
-        || value.get("settlement").and_then(Value::as_str) != Some("manual")
+        || !matches!(
+            value.get("settlement").and_then(Value::as_str),
+            Some("auto" | "manual")
+        )
         || value.get("reserved_microusd").and_then(Value::as_i64) != Some(reservation)
     {
         return Err(());
+    }
+    match value.get("actual_microusd") {
+        None | Some(Value::Null) => {}
+        Some(Value::Number(n)) if n.as_i64().is_some_and(|v| v >= 0) => {}
+        _ => return Err(()),
     }
     let mut text = value
         .get("text")
@@ -168,8 +176,8 @@ export async function uploadServerImages(token, meta, bundle) {
             }
         });
         view! {
-            <details class="skills">
-                <summary>{move || if chinese.get() { "服务器文本聊天（实验性）" } else { "Server text chat (experimental)" }}</summary>
+            <section class="panel-card">
+                <h3 class="panel-title">{move || if chinese.get() { "服务器文本聊天" } else { "Server text chat" }}</h3>
                 <p class="subtle">{move || if chinese.get() { "仅发送所选分支、其中的图片和所选 skill；图片使用非流式请求，不发送其他分支或记忆。发送可能计费，预留需人工结算，未知结果不得假定免费。空输入可准备重试当前用户消息。" } else { "Sends the selected branch, its images and skill, not other branches or memory. Images use a non-streaming request. Requests may incur charges and reservations require manual reconciliation. An unknown outcome is not free. Leave empty to retry the current user message." }}</p>
                 <button disabled=move || !signed_in.get() || busy.get() || pending.get() || editing.get().is_some() || image_job.get().is_some() on:click=move |_| {
                     let Some(current) = session.get_value() else { return; };
@@ -278,7 +286,7 @@ export async function uploadServerImages(token, meta, bundle) {
                 <button disabled=move || !stream_active.get() on:click=move |_| { stream_controller.update_value(|c| { if let Some(c)=c.as_ref() { c.abort(); } }); status.set("已停止等待；供应商可能继续并计费 / Stopped waiting; the provider may continue and charge".into()); }>{move || if chinese.get() { "停止等待服务器流" } else { "Stop waiting for server stream" }}</button>
                 {move || preview.get().map(|(text,refusal,truncated)| view! { <div aria-live="polite"><p>{move || if chinese.get() { "临时预览，等待完整终态 / Provisional preview" } else { "Provisional preview; waiting for a complete terminal response" }}</p><pre>{text}{refusal}</pre>{truncated.then(|| view! { <p>"Preview truncated"</p> })}</div> })}
                 <p role="status">{move || status.get()}</p>
-            </details>
+            </section>
         }
     }
 }
@@ -294,6 +302,13 @@ mod tests {
         let id = Uuid::new_v4();
         let valid = json!({"request_id":id,"settlement":"manual","reserved_microusd":42,"text":"answer","refusal":null,"incomplete":false});
         assert_eq!(parse_response(&valid, id, 42).unwrap(), "answer");
+        let mut auto_valid = valid.clone();
+        auto_valid["settlement"] = json!("auto");
+        auto_valid["actual_microusd"] = json!(19);
+        assert_eq!(parse_response(&auto_valid, id, 42).unwrap(), "answer");
+        let mut bad_actual = auto_valid.clone();
+        bad_actual["actual_microusd"] = json!(-1);
+        assert!(parse_response(&bad_actual, id, 42).is_err());
         assert!(parse_response(&valid, Uuid::new_v4(), 42).is_err());
         assert!(parse_response(&valid, id, 43).is_err());
         for (key, value) in [

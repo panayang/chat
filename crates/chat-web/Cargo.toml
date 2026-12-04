@@ -12,9 +12,10 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 uuid = { version = "1", features = ["v4", "js"] }
 zeroize = { version = "1", features = ["alloc"] }
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-sha2 = "0.10"
+data-encoding = "2.11"
 getrandom = { version = "0.2", features = ["js"] }
 chat-markdown = { path = "../chat-markdown" }
 futures-util = "0.3"
@@ -22,4 +23,4 @@ js-sys = "0.3"
 leptos = { version = "0.8.23", default-features = false, features = ["csr"] }
 wasm-bindgen-futures = "0.4"
 wasm-bindgen = "0.2"
-web-sys = { version = "0.3", features = ["SubmitEvent", "Window", "Storage", "Blob", "BlobPropertyBag", "Url", "Document", "Element", "HtmlMediaElement", "HtmlInputElement", "File", "FileList", "Location", "History", "Request", "RequestInit", "RequestMode", "RequestRedirect", "RequestCredentials", "RequestCache", "ReferrerPolicy", "Response", "Headers", "ReadableStream", "ReadableStreamDefaultReader", "AbortController", "AbortSignal"] }
+web-sys = { version = "0.3", features = ["SubmitEvent", "Window", "Storage", "Blob", "BlobPropertyBag", "Url", "Document", "Element", "HtmlElement", "HtmlMediaElement", "HtmlInputElement", "HtmlTextAreaElement", "HtmlSelectElement", "HtmlAnchorElement", "MouseEvent", "KeyboardEvent", "Event", "EventTarget", "Node", "DomTokenList", "Navigator", "Clipboard", "File", "FileList", "Location", "History", "Request", "RequestInit", "RequestMode", "RequestRedirect", "RequestCredentials", "RequestCache", "ReferrerPolicy", "Response", "Headers", "ReadableStream", "ReadableStreamDefaultReader", "AbortController", "AbortSignal"] }

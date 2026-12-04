@@ -5,13 +5,13 @@ use serde_json::Value;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-fn valid_token(token: &str) -> bool {
+pub(crate) fn valid_token(token: &str) -> bool {
     token.len() == 43
         && token
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
-fn parse_fragment(hash: &str) -> Option<(&str, bool)> {
+pub(crate) fn parse_fragment(hash: &str) -> Option<(&str, bool)> {
     let value = hash.strip_prefix("#share=")?;
     let (token, private) = match value.strip_suffix("&private=1") {
         Some(token) => (token, true),
@@ -71,7 +71,7 @@ export async function fetchShareBundle(token, session) {
         async fn fetch_share_bundle(token: &str, session: &str) -> Result<JsValue, JsValue>;
     }
 
-    fn take_share_fragment() -> Result<Option<(String, bool)>, ()> {
+    pub(crate) fn take_share_fragment() -> Result<Option<(String, bool)>, ()> {
         let window = crate::passkey::browser()?;
         let location = window.location();
         let hash = location.hash().map_err(|_| ())?;
@@ -118,9 +118,14 @@ export async function fetchShareBundle(token, session) {
         editing: RwSignal<Option<Uuid>>,
         image_job: RwSignal<Option<Uuid>>,
         on_load: Callback<Conversation>,
+        #[prop(optional)] on_hash: Option<Callback<()>>,
     ) -> impl IntoView {
         let initial = take_share_fragment().ok().flatten();
-        let from_link = initial.is_some();
+        if initial.is_some() {
+            if let Some(cb) = on_hash {
+                cb.run(());
+            }
+        }
         let token = RwSignal::new(initial.as_ref().map_or_else(String::new, |v| v.0.clone()));
         let private = RwSignal::new(initial.as_ref().is_some_and(|v| v.1));
         let preview = RwSignal::new(None::<Preview>);
@@ -135,7 +140,9 @@ export async function fetchShareBundle(token, session) {
                     link_revision.update(|v| *v = v.wrapping_add(1));
                     token.set(value); private.set(is_private); preview.set(None);
                     status.set("分享链接已载入，请确认读取 / Share link loaded; confirm retrieval".into());
-                    if let Some(details) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("open-share")) { let _ = details.set_attribute("open", ""); }
+                    if let Some(cb) = on_hash {
+                        cb.run(());
+                    }
                 },
                 Err(()) => status.set("无法清除地址栏中的分享令牌 / Unable to remove the share token from the address bar".into()),
                 Ok(None) => {},
@@ -143,8 +150,8 @@ export async function fetchShareBundle(token, session) {
             },
         );
         on_cleanup(move || listener.remove());
-        view! { <details id="open-share" class="skills" open=from_link>
-            <summary>{move || if chinese.get() { "打开分享（实验性）" } else { "Open share (experimental)" }}</summary>
+        view! { <section id="open-share" class="panel-card">
+            <h3 class="panel-title">{move || if chinese.get() { "打开分享" } else { "Open share" }}</h3>
             <p class="subtle">{move || if chinese.get() { "公开分享无需登录；私密分享需要指定账户登录。链接中的令牌位于地址片段，会尝试在页面加载后从地址栏移除；浏览器或扩展仍可能保留副本。确认导入会替换当前对话、草稿和待发送图片，并创建新的临时对话。" } else { "Public shares do not require sign-in; private shares require the specified account. A link carries the token in its fragment; the app attempts to remove it from the address bar after loading, but browsers or extensions may retain copies. Confirming replaces the current chat, draft and pending images with a new temporary chat." }}</p>
             <input aria-label="Share token" type="password" autocomplete="off" placeholder="Share token" prop:value=move || token.get() on:input=move |ev| { token.set(event_target_value(&ev)); preview.set(None); } disabled=move || busy.get() || pending.get()/>
             <label><input type="checkbox" prop:checked=move || private.get() on:change=move |ev| { private.set(event_target_checked(&ev)); preview.set(None); } disabled=move || busy.get() || pending.get()/>{move || if chinese.get() { "使用当前账户打开私密分享" } else { "Use current account for a private share" }}</label>
@@ -172,7 +179,7 @@ export async function fetchShareBundle(token, session) {
                 preview.set(None); on_load.run(data.tree); images.set(data.loaded_images); status.set("分享已作为新临时对话导入 / Share imported as a new temporary chat".into());
             }>{move || if chinese.get() { "2. 确认替换并导入" } else { "2. Confirm replacement and import" }}</button>
             <p role="status">{move || status.get()}</p>
-        </details> }
+        </section> }
     }
 }
 #[cfg(target_arch = "wasm32")]

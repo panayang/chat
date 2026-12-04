@@ -57,7 +57,7 @@ fn parse_sessions(value: &Value) -> Result<Vec<SessionInfo>, ()> {
 #[cfg(target_arch = "wasm32")]
 mod ui {
     use super::*;
-    use crate::passkey::{Session, request};
+    use crate::passkey::{Session, parse_session, request};
     use leptos::{prelude::*, reactive::owner::LocalStorage};
     use wasm_bindgen_futures::spawn_local;
 
@@ -74,10 +74,34 @@ mod ui {
         let selected = RwSignal::new(None::<Uuid>);
         let message = RwSignal::new(String::new());
         view! {
-            <details class="skills">
-                <summary>{move || if chinese.get() { "登录会话管理（实验性）" } else { "Manage sign-in sessions (experimental)" }}</summary>
-                <p class="subtle">{move || if chinese.get() { "仅列出当前账户未撤销且未过期的活跃会话；时间为 Unix 秒。当前会话请使用退出登录。" } else { "Lists only active, unexpired sessions on this account; times are Unix seconds. Use Sign out for the current session." }}</p>
-                <button disabled=move || !signed_in.get() || busy.get() on:click=move |_| {
+            <section class="panel-card">
+                <h3 class="panel-title">{move || if chinese.get() { "登录会话管理" } else { "Manage sign-in sessions" }}</h3>
+                <p class="subtle">{move || if chinese.get() { "仅列出当前账户未撤销且未过期的活跃会话；可轮换当前会话令牌。时间为 Unix 秒。" } else { "Lists active, unexpired sessions on this account; supports rotating the current session token. Times are Unix seconds." }}</p>
+                <div class="btn-row">
+                <button type="button" class="btn-secondary" disabled=move || !signed_in.get() || busy.get() on:click=move |_| {
+                    let Some(current) = session.get_value() else { return; };
+                    busy.set(true); message.set(String::new());
+                    spawn_local(async move {
+                        let result = async {
+                            let response = request("POST", "/api/sessions/rotate", None, Some(current.token.as_str())).await?.ok_or(())?;
+                            parse_session(&response)
+                        }.await;
+                        if session.with_value(|s| s.as_ref().is_some_and(|s| s.id == current.id)) {
+                            match result {
+                                Ok(rotated) => {
+                                    session.set_value(Some(rotated));
+                                    owner.set(None);
+                                    sessions.set(Vec::new());
+                                    selected.set(None);
+                                    message.set(if chinese.get_untracked() { "会话令牌已轮换" } else { "Session token rotated" }.into());
+                                }
+                                Err(()) => message.set(if chinese.get_untracked() { "会话轮换失败" } else { "Session rotation failed" }.into()),
+                            }
+                        }
+                        busy.set(false);
+                    });
+                }>{move || if chinese.get() { "轮换当前会话" } else { "Rotate session" }}</button>
+                <button type="button" class="btn-secondary" disabled=move || !signed_in.get() || busy.get() on:click=move |_| {
                     let Some(current) = session.get_value() else { return; };
                     busy.set(true); account.set(None); message.set(String::new());
                     spawn_local(async move {
@@ -89,6 +113,7 @@ mod ui {
                         busy.set(false);
                     });
                 }>{move || if chinese.get() { "显示我的账户 ID" } else { "Show my account ID" }}</button>
+                </div>
                 {move || account.get().filter(|(owner,_)| signed_in.get() && session.with_value(|s| s.as_ref().is_some_and(|s| s.id == *owner))).map(|(_,id)| view! { <p>{format!("{} {id}", if chinese.get() { "账户 ID：" } else { "Account ID:" })}</p> })}
                 <button disabled=move || !signed_in.get() || busy.get() on:click=move |_| {
                     let Some(current) = session.get_value() else { return; };
@@ -127,7 +152,7 @@ mod ui {
                     });
                 }>{move || if chinese.get() { "确认撤销所选会话" } else { "Confirm session revocation" }}</button>
                 <p role="status">{move || if signed_in.get() { message.get() } else { String::new() }}</p>
-            </details>
+            </section>
         }
     }
 }

@@ -69,8 +69,8 @@ mod ui {
         let selected = RwSignal::new(None::<Uuid>);
         let busy = RwSignal::new(false);
         let status = RwSignal::new(String::new());
-        view! { <details class="skills">
-            <summary>{move || if chinese.get() { "管理已创建的分享" } else { "Manage created shares" }}</summary>
+        view! { <section class="panel-card">
+            <h3 class="panel-title">{move || if chinese.get() { "管理已创建的分享" } else { "Manage created shares" }}</h3>
             <p class="subtle">{move || if chinese.get() { "列表不包含令牌；撤销会使该分享失效。最多显示 500 条。" } else { "The list does not contain tokens. Revocation invalidates the share. At most 500 entries are shown." }}</p>
             <button disabled=move || !signed_in.get() || busy.get() on:click=move |_| {
                 let Some(current) = session.get_value() else { return; }; busy.set(true); owner.set(None); list.set(None); selected.set(None); status.set(String::new());
@@ -102,7 +102,7 @@ mod ui {
                 });
             }>{move || if chinese.get() { "确认撤销分享" } else { "Confirm revocation" }}</button>
             <p role="status">{move || if signed_in.get() { status.get() } else { String::new() }}</p>
-        </details> }
+        </section> }
     }
 }
 #[cfg(target_arch = "wasm32")]

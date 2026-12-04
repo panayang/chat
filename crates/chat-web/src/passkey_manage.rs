@@ -113,8 +113,8 @@ mod ui {
                 totp.set(String::new());
             }
         });
-        view! { <details class="skills">
-            <summary>{move || if chinese.get() { "Passkey 管理（实验性）" } else { "Manage passkeys (experimental)" }}</summary>
+        view! { <section class="panel-card">
+            <h3 class="panel-title">{move || if chinese.get() { "Passkey 管理" } else { "Manage passkeys" }}</h3>
             <p class="subtle">{move || if chinese.get() { "添加或撤销需再次验证已有 Passkey 或使用新的 TOTP 验证码；验证码不能重复使用。没有其他二次验证方式时服务器会拒绝删除最后一个。撤销不会删除认证器上的凭据。" } else { "Adding or revoking requires a fresh passkey assertion or a new TOTP code; codes cannot be reused. The server rejects removal of the last factor. Revocation does not erase the credential from the authenticator." }}</p>
             <button disabled=move || !signed_in.get() || busy.get() on:click=move |_| {
                 let Some(current)=session.get_value() else { return; }; busy.set(true); owner.set(None); keys.set(Vec::new()); selected.set(None); status.set(String::new());
@@ -183,7 +183,7 @@ mod ui {
                     if session.with_value(|s| s.as_ref().is_some_and(|s| s.id==current.id)) { owner.set(None); keys.set(Vec::new()); status.set(if result.is_ok() { "Passkey 已添加，请刷新列表 / Passkey added; refresh the list" } else { "添加失败或结果未知；设备可能已创建凭据，请刷新 / Addition failed or result unknown; device may have created a credential, refresh" }.into()); } busy.set(false); });
             }>{move || if chinese.get() { "3. 创建新 Passkey" } else { "3. Create new passkey" }}</button>
             <p role="status">{move || if signed_in.get() { status.get() } else { String::new() }}</p>
-        </details> }
+        </section> }
     }
 }
 #[cfg(target_arch = "wasm32")]

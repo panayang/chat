@@ -207,8 +207,8 @@ export function getSnapshot(id, token) { return snapshotRequest(id, token, '', n
             }
         });
         view! {
-            <details class="skills">
-                <summary>{move || if chinese.get() { "服务器快照（实验性）" } else { "Server snapshots (experimental)" }}</summary>
+            <section class="panel-card">
+                <h3 class="panel-title">{move || if chinese.get() { "服务器快照与分享" } else { "Server snapshots and shares" }}</h3>
                 <p class="subtle">{move || if chinese.get() { "仅同步模式可手动保存完整对话树、图片与 skill；服务器持有加密密钥。分享包含所选范围内的图片。切换模式不会删除已有副本；结果未知或版本冲突时不可盲目覆盖。" } else { "Only sync mode can manually save a complete conversation tree, images and skills. The server holds the encryption key. Shares include images in the selected scope. Changing mode does not delete existing copies; do not overwrite blindly after an unknown result or revision conflict." }}</p>
                 <button disabled=move || !signed_in.get() || busy.get() || pending.get() || editing.get().is_some() || image_job.get().is_some() || storage.get() != Storage::Synced on:click=move |_| {
                     let Some(current) = session.get_value() else { return; };
@@ -317,7 +317,7 @@ export function getSnapshot(id, token) { return snapshotRequest(id, token, '', n
                     on_load.run((data.tree, data.loaded_images)); status.set("服务器快照已加载，当前模式为同步 / Server snapshot loaded in sync mode".into());
                 }>{move || if chinese.get() { "确认替换并加载" } else { "Confirm replacement and load" }}</button>
                 <p role="status">{move || if signed_in.get() { status.get() } else { String::new() }}</p>
-            </details>
+            </section>
         }
     }
 }
