@@ -66,12 +66,63 @@ pub struct AsrTranscript {
     pub usage: Option<Value>,
     pub provider_request_id: Option<String>,
     pub reserved_microusd: i64,
+    pub actual_microusd: Option<i64>,
 }
 #[derive(Clone, Debug)]
 pub struct Generation {
     pub text: String,
     pub refusal: Option<String>,
     pub incomplete: bool,
+    pub reserved_microusd: i64,
+    pub actual_microusd: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TotpEnrollment {
+    pub secret_base32: Zeroizing<String>,
+    pub algorithm: String,
+    pub digits: u8,
+    pub period: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DreamConfigStatus {
+    pub owner_id: Uuid,
+    pub enabled: bool,
+    pub interval_seconds: i64,
+    pub next_due_unix: Option<i64>,
+    pub last_run_unix: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DreamRunOutcome {
+    pub revision: u64,
+    pub store_revision: i64,
+    pub actual_microusd: i64,
+    pub fact_count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveUsageQuote {
+    pub usage: String,
+    pub capability: String,
+    pub name: String,
+    pub model_id: String,
+    pub protocol: String,
+    pub quote_id: Uuid,
+    pub reservation_microusd: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveEphemeralSession {
+    pub request_id: Uuid,
+    pub endpoint: String,
+    pub model_id: String,
+    pub protocol: String,
+    pub ephemeral_secret: Option<String>,
+    pub expires_at: Option<i64>,
+    pub setup: Option<Value>,
+    pub actual_microusd: Option<i64>,
     pub reserved_microusd: i64,
 }
 
@@ -153,6 +204,9 @@ pub enum SecurityEventKind {
     PasskeyAdded,
     PasskeyRevoked,
     PasskeyRestored,
+    PivAdded,
+    PivRevoked,
+    PivRestored,
     SessionStarted,
     SessionRevoked,
     SessionRestored,
@@ -182,6 +236,20 @@ fn identifier(value: &Value) -> Result<Uuid, String> {
         .as_str()
         .and_then(|v| Uuid::parse_str(v).ok())
         .ok_or_else(|| "invalid server response".into())
+}
+/// Validate `"auto"` or `"manual"` settlement metadata and parse optional non-negative actual cost.
+fn parse_settlement(value: &Value) -> Result<Option<i64>, String> {
+    if !matches!(value["settlement"].as_str(), Some("auto" | "manual")) {
+        return Err("invalid server response".into());
+    }
+    if value.get("actual_microusd").is_none_or(Value::is_null) {
+        return Ok(None);
+    }
+    let amount = integer(value, "actual_microusd")?;
+    if amount < 0 {
+        return Err("invalid server response".into());
+    }
+    Ok(Some(amount))
 }
 fn status_error(status: StatusCode) -> String {
     match status {
@@ -272,11 +340,48 @@ impl DevelopmentClient {
 
     /// Experimental remote transport: only chat.apich.org:443, with explicit
     /// CA trust, TLS 1.3, hybrid key exchange, and no plaintext fallback.
-    /// The corresponding production server and deployment are not implemented.
     pub fn new_h3_remote(trusted_ca_der: &[u8]) -> Result<Self, &'static str> {
         let mut client = Self::new(443)?;
         client.h3 = Some(h3::H3Client::remote(trusted_ca_der)?);
         Ok(client)
+    }
+
+    /// Connect to `chat.apich.org:443` via pooled HTTP/3 (with TLS 1.3 TCP fallback)
+    /// trusting the built-in WebPKI root CAs and hybrid PQC (`X25519MLKEM768`).
+    pub fn new_h3_remote_system_roots() -> Result<Self, &'static str> {
+        let mut client = Self::new(443)?;
+        client.h3 = Some(h3::H3Client::remote_system_roots()?);
+        Ok(client)
+    }
+
+    /// Configure an mTLS client certificate chain and PKCS#8 private key (e.g. PIV smartcard)
+    /// on the HTTP/3 + TLS 1.3 transport.
+    pub fn with_piv_identity(
+        mut self,
+        cert_chain_der: Vec<Vec<u8>>,
+        private_key_der: &[u8],
+    ) -> Result<Self, &'static str> {
+        let h3 = self
+            .h3
+            .take()
+            .ok_or("PIV mTLS identity requires HTTP/3 or TLS transport")?;
+        self.h3 = Some(h3.with_client_auth_cert(cert_chain_der, private_key_der)?);
+        Ok(self)
+    }
+
+    /// Derive a readable default session device label from OS and host environment.
+    pub fn default_device_label() -> String {
+        let os = std::env::consts::OS;
+        let host = std::env::var("HOSTNAME")
+            .or_else(|_| std::env::var("COMPUTERNAME"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let label = match host {
+            Some(host) => format!("{os} ({host})"),
+            None => format!("{os}-{}", std::env::consts::ARCH),
+        };
+        label.chars().take(64).collect()
     }
 
     async fn request(
@@ -307,7 +412,13 @@ impl DevelopmentClient {
             return serde_json::from_slice(&bytes).map_err(|_| "invalid server response".into());
         }
         let mut req = self.client.request(method, format!("{}{path}", self.base));
-        if path == "/api/generate" {
+        if path == "/api/audio/transcriptions" {
+            req = req.timeout(Duration::from_secs(750));
+        } else if matches!(
+            path,
+            "/api/generate" | "/api/generate/images" | "/api/memory/dream"
+        ) || path.starts_with("/api/tools/")
+        {
             req = req.timeout(Duration::from_secs(130));
         }
         if let Some(value) = body {
@@ -581,13 +692,20 @@ impl DevelopmentClient {
         ))
     }
     pub async fn totp(&self, challenge: &str, code: &str) -> Result<LoginSession, String> {
+        self.totp_with_label(challenge, code, &Self::default_device_label())
+            .await
+    }
+    pub async fn totp_with_label(
+        &self,
+        challenge: &str,
+        code: &str,
+        device_label: &str,
+    ) -> Result<LoginSession, String> {
         let result = self
             .request(
                 reqwest::Method::POST,
                 "/api/login/totp",
-                Some(
-                    json!({"challenge":challenge,"code":code,"device_label":"Desktop development"}),
-                ),
+                Some(json!({"challenge":challenge,"code":code,"device_label":device_label})),
                 None,
             )
             .await?;
@@ -680,7 +798,8 @@ impl DevelopmentClient {
             .ok_or("invalid server response")?
             .to_owned();
         let reservation_microusd = integer(&result, "reservation_microusd")?;
-        if reservation_microusd <= 0 || result["settlement"] != "manual" {
+        parse_settlement(&result)?;
+        if reservation_microusd <= 0 {
             return Err("invalid server response".into());
         }
         let model_id = result["model_id"]
@@ -717,10 +836,8 @@ impl DevelopmentClient {
                                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
                     })
                     .ok_or("invalid server response")?;
-                if value["capability"] != "chat"
-                    || value["settlement"] != "manual"
-                    || !seen.insert(usage.to_owned())
-                {
+                parse_settlement(value)?;
+                if value["capability"] != "chat" || !seen.insert(usage.to_owned()) {
                     return Err("invalid server response".into());
                 }
                 let name = value["name"]
@@ -782,14 +899,11 @@ impl DevelopmentClient {
                     .ok_or("invalid server response")?;
                 let protocol = value["protocol"]
                     .as_str()
-                    .filter(|s| matches!(*s, "deepseek_asr" | "openai_transcription"))
+                    .filter(|s| matches!(*s, "deepseek_asr" | "openai_transcription" | "gemini_asr"))
                     .ok_or("invalid server response")?;
                 let amount = integer(value, "reservation_microusd")?;
-                if value["capability"] != "asr"
-                    || value["settlement"] != "manual"
-                    || amount <= 0
-                    || !seen.insert(usage.to_owned())
-                {
+                parse_settlement(value)?;
+                if value["capability"] != "asr" || amount <= 0 || !seen.insert(usage.to_owned()) {
                     return Err("invalid server response".into());
                 }
                 Ok(AsrQuote {
@@ -841,8 +955,8 @@ impl DevelopmentClient {
             )
             .await?;
         let result: Value = serde_json::from_slice(&data).map_err(|_| "invalid server response")?;
+        let actual_microusd = parse_settlement(&result)?;
         if identifier(&result["request_id"])? != request_id
-            || result["settlement"] != "manual"
             || integer(&result, "reserved_microusd")? != quote.reservation_microusd
         {
             return Err("invalid server response".into());
@@ -892,6 +1006,7 @@ impl DevelopmentClient {
             usage,
             provider_request_id,
             reserved_microusd: quote.reservation_microusd,
+            actual_microusd,
         })
     }
     pub async fn generate(
@@ -930,7 +1045,8 @@ impl DevelopmentClient {
                 Some(token),
             )
             .await?;
-        if identifier(&result["request_id"])? != request_id || result["settlement"] != "manual" {
+        let actual_microusd = parse_settlement(&result)?;
+        if identifier(&result["request_id"])? != request_id {
             return Err("invalid server response".into());
         }
         let text = result["text"]
@@ -959,6 +1075,7 @@ impl DevelopmentClient {
             refusal,
             incomplete,
             reserved_microusd,
+            actual_microusd,
         })
     }
     /// Send only the selected branch and its referenced image bytes. The
@@ -1043,7 +1160,8 @@ impl DevelopmentClient {
             )
             .await?;
         let result: Value = serde_json::from_slice(&data).map_err(|_| "invalid server response")?;
-        if identifier(&result["request_id"])? != request_id || result["settlement"] != "manual" {
+        let actual_microusd = parse_settlement(&result)?;
+        if identifier(&result["request_id"])? != request_id {
             return Err("invalid server response".into());
         }
         let text = result["text"]
@@ -1072,6 +1190,7 @@ impl DevelopmentClient {
             refusal,
             incomplete,
             reserved_microusd,
+            actual_microusd,
         })
     }
     /// Deltas are provisional; only the returned generation is authoritative.
@@ -1368,6 +1487,9 @@ impl DevelopmentClient {
                 Some("passkey_added") => SecurityEventKind::PasskeyAdded,
                 Some("passkey_revoked") => SecurityEventKind::PasskeyRevoked,
                 Some("passkey_restored") => SecurityEventKind::PasskeyRestored,
+                Some("piv_added") => SecurityEventKind::PivAdded,
+                Some("piv_revoked") => SecurityEventKind::PivRevoked,
+                Some("piv_restored") => SecurityEventKind::PivRestored,
                 Some("session_started") => SecurityEventKind::SessionStarted,
                 Some("session_revoked") => SecurityEventKind::SessionRevoked,
                 Some("session_restored") => SecurityEventKind::SessionRestored,
@@ -1669,15 +1791,26 @@ impl DevelopmentClient {
         &self,
         token: &str,
         label: &str,
-        totp_code: &str,
-    ) -> Result<Value, String> {
-        self.request(
-            reqwest::Method::POST,
-            "/api/piv",
-            Some(json!({ "label": label, "totp_code": totp_code })),
-            Some(token),
-        )
-        .await
+        subject_cn: Option<&str>,
+        cert_der: Option<&[u8]>,
+        totp_code: Option<&str>,
+    ) -> Result<Uuid, String> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let cert_der_base64 = cert_der.map(|bytes| STANDARD.encode(bytes));
+        let result = self
+            .request(
+                reqwest::Method::POST,
+                "/api/piv",
+                Some(json!({
+                    "label": label,
+                    "subject_cn": subject_cn,
+                    "cert_der_base64": cert_der_base64,
+                    "totp_code": totp_code,
+                })),
+                Some(token),
+            )
+            .await?;
+        identifier(&result["id"])
     }
     pub async fn revoke_piv(&self, token: &str, id: Uuid) -> Result<(), String> {
         self.request(
@@ -1689,23 +1822,537 @@ impl DevelopmentClient {
         .await?;
         Ok(())
     }
-    pub async fn login_piv(&self, username: &str) -> Result<LoginSession, String> {
+    pub async fn login_piv(
+        &self,
+        username: Option<&str>,
+        device_label: Option<&str>,
+    ) -> Result<LoginSession, String> {
+        let label = device_label
+            .map(str::to_owned)
+            .unwrap_or_else(Self::default_device_label);
         let result = self
             .request(
                 reqwest::Method::POST,
                 "/api/login/piv",
-                Some(json!({ "username": username, "device_label": "Desktop PIV" })),
+                Some(json!({ "username": username, "device_label": label })),
                 None,
             )
             .await?;
-        Ok(LoginSession {
-            id: identifier(&result["session_id"])?,
-            token: Zeroizing::new(
-                result["session_token"]
+        parse_session_response(&result)
+    }
+    pub async fn rotate_session(&self, token: &str) -> Result<LoginSession, String> {
+        let result = self
+            .request(
+                reqwest::Method::POST,
+                "/api/sessions/rotate",
+                None,
+                Some(token),
+            )
+            .await?;
+        parse_session_response(&result)
+    }
+    pub async fn enroll_active_totp(&self, token: &str) -> Result<TotpEnrollment, String> {
+        let result = self
+            .request(
+                reqwest::Method::POST,
+                "/api/mfa/totp/enroll",
+                None,
+                Some(token),
+            )
+            .await?;
+        let secret = result["secret_base32"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("invalid server response")?;
+        let algorithm = result["algorithm"]
+            .as_str()
+            .ok_or("invalid server response")?
+            .to_owned();
+        let digits = result["digits"]
+            .as_u64()
+            .and_then(|d| u8::try_from(d).ok())
+            .ok_or("invalid server response")?;
+        let period = result["period"]
+            .as_u64()
+            .and_then(|p| u32::try_from(p).ok())
+            .ok_or("invalid server response")?;
+        Ok(TotpEnrollment {
+            secret_base32: Zeroizing::new(secret.to_owned()),
+            algorithm,
+            digits,
+            period,
+        })
+    }
+    pub async fn confirm_active_totp(&self, token: &str, code: &str) -> Result<(), String> {
+        self.request(
+            reqwest::Method::POST,
+            "/api/mfa/totp/enroll/confirm",
+            Some(json!({ "code": code })),
+            Some(token),
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn delete_conversation(
+        &self,
+        token: &str,
+        id: Uuid,
+        expected_revision: i64,
+    ) -> Result<(), String> {
+        self.request(
+            reqwest::Method::DELETE,
+            &format!("/api/conversations/{id}"),
+            Some(json!({ "expected_revision": expected_revision })),
+            Some(token),
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn delete_memory(
+        &self,
+        token: &str,
+        expected_revision: Option<i64>,
+    ) -> Result<(), String> {
+        let body = expected_revision.map(|rev| json!({ "expected_revision": rev }));
+        self.request(reqwest::Method::DELETE, "/api/memory", body, Some(token))
+            .await?;
+        Ok(())
+    }
+    pub async fn delete_skills(
+        &self,
+        token: &str,
+        expected_revision: Option<i64>,
+    ) -> Result<(), String> {
+        let body = expected_revision.map(|rev| json!({ "expected_revision": rev }));
+        self.request(reqwest::Method::DELETE, "/api/skills", body, Some(token))
+            .await?;
+        Ok(())
+    }
+    pub async fn catalog(&self, token: &str) -> Result<Value, String> {
+        self.request(reqwest::Method::GET, "/api/catalog", None, Some(token))
+            .await
+    }
+    pub async fn dream_status(&self, token: &str) -> Result<DreamConfigStatus, String> {
+        let result = self
+            .request(
+                reqwest::Method::GET,
+                "/api/memory/dream/status",
+                None,
+                Some(token),
+            )
+            .await?;
+        parse_dream_config(&result)
+    }
+    pub async fn update_dream_config(
+        &self,
+        token: &str,
+        enabled: bool,
+        interval_seconds: i64,
+    ) -> Result<DreamConfigStatus, String> {
+        let result = self
+            .request(
+                reqwest::Method::PUT,
+                "/api/memory/dream/config",
+                Some(json!({ "enabled": enabled, "interval_seconds": interval_seconds })),
+                Some(token),
+            )
+            .await?;
+        parse_dream_config(&result)
+    }
+    pub async fn trigger_dream(&self, token: &str) -> Result<DreamRunOutcome, String> {
+        let result = self
+            .request(reqwest::Method::POST, "/api/memory/dream", None, Some(token))
+            .await?;
+        let revision = result["revision"]
+            .as_u64()
+            .ok_or("invalid server response")?;
+        let store_revision = integer(&result, "store_revision")?;
+        let actual_microusd = integer(&result, "actual_microusd")?;
+        let fact_count = result["fact_count"]
+            .as_u64()
+            .and_then(|c| usize::try_from(c).ok())
+            .ok_or("invalid server response")?;
+        Ok(DreamRunOutcome {
+            revision,
+            store_revision,
+            actual_microusd,
+            fact_count,
+        })
+    }
+    pub async fn live_usages(&self, token: &str) -> Result<Vec<LiveUsageQuote>, String> {
+        let result = self
+            .request(reqwest::Method::GET, "/api/live/models", None, Some(token))
+            .await?;
+        let items = result["usages"]
+            .as_array()
+            .filter(|v| v.len() <= 64)
+            .ok_or("invalid server response")?;
+        let mut out = Vec::with_capacity(items.len());
+        for value in items {
+            parse_settlement(value)?;
+            let reservation_microusd = integer(value, "reservation_microusd")?;
+            if reservation_microusd <= 0 {
+                return Err("invalid server response".into());
+            }
+            out.push(LiveUsageQuote {
+                usage: value["usage"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("invalid server response")?
+                    .to_owned(),
+                capability: value["capability"]
                     .as_str()
                     .ok_or("invalid server response")?
                     .to_owned(),
-            ),
+                name: value["name"]
+                    .as_str()
+                    .ok_or("invalid server response")?
+                    .to_owned(),
+                model_id: value["model_id"]
+                    .as_str()
+                    .ok_or("invalid server response")?
+                    .to_owned(),
+                protocol: value["protocol"]
+                    .as_str()
+                    .ok_or("invalid server response")?
+                    .to_owned(),
+                quote_id: identifier(&value["quote_id"])?,
+                reservation_microusd,
+            });
+        }
+        Ok(out)
+    }
+    pub async fn live_ephemeral(
+        &self,
+        token: &str,
+        request_id: Uuid,
+        quote: &LiveUsageQuote,
+        target_language: Option<&str>,
+        instructions: Option<&str>,
+        voice: Option<&str>,
+    ) -> Result<LiveEphemeralSession, String> {
+        let result = self
+            .request(
+                reqwest::Method::POST,
+                "/api/live/ephemeral",
+                Some(json!({
+                    "usage": quote.usage,
+                    "request_id": request_id,
+                    "expected_model_id": quote.model_id,
+                    "expected_quote_id": quote.quote_id,
+                    "expected_reservation_microusd": quote.reservation_microusd,
+                    "target_language": target_language,
+                    "instructions": instructions,
+                    "voice": voice,
+                })),
+                Some(token),
+            )
+            .await?;
+        let actual_microusd = parse_settlement(&result)?;
+        let reserved_microusd = integer(&result, "reserved_microusd")?;
+        if identifier(&result["request_id"])? != request_id
+            || reserved_microusd != quote.reservation_microusd
+        {
+            return Err("invalid server response".into());
+        }
+        Ok(LiveEphemeralSession {
+            request_id,
+            endpoint: result["endpoint"]
+                .as_str()
+                .ok_or("invalid server response")?
+                .to_owned(),
+            model_id: result["model_id"]
+                .as_str()
+                .ok_or("invalid server response")?
+                .to_owned(),
+            protocol: result["protocol"]
+                .as_str()
+                .ok_or("invalid server response")?
+                .to_owned(),
+            ephemeral_secret: result["ephemeral_secret"].as_str().map(str::to_owned),
+            expires_at: result["expires_at"].as_i64(),
+            setup: (!result["setup"].is_null()).then(|| result["setup"].clone()),
+            actual_microusd,
+            reserved_microusd,
         })
     }
+    pub async fn initial_passkey_start(
+        &self,
+        enrollment: &Enrollment,
+    ) -> Result<(Value, Zeroizing<String>), String> {
+        let result = self
+            .request(
+                reqwest::Method::POST,
+                "/api/mfa/passkey/start",
+                Some(json!({
+                    "user_id": enrollment.user_id,
+                    "enrollment_token": enrollment.token.as_str(),
+                })),
+                None,
+            )
+            .await?;
+        parse_passkey_challenge(&result)
+    }
+    pub async fn initial_passkey_finish(
+        &self,
+        enrollment: &Enrollment,
+        ceremony: &str,
+        credential: Value,
+        label: &str,
+    ) -> Result<Uuid, String> {
+        let result = self
+            .request(
+                reqwest::Method::POST,
+                "/api/mfa/passkey/finish",
+                Some(json!({
+                    "user_id": enrollment.user_id,
+                    "enrollment_token": enrollment.token.as_str(),
+                    "ceremony": ceremony,
+                    "credential": credential,
+                    "label": label,
+                })),
+                None,
+            )
+            .await?;
+        identifier(&result["id"])
+    }
+    pub async fn passkey_login_start(
+        &self,
+        challenge: &str,
+    ) -> Result<(Value, Zeroizing<String>), String> {
+        let result = self
+            .request(
+                reqwest::Method::POST,
+                "/api/login/passkey/start",
+                Some(json!({ "challenge": challenge })),
+                None,
+            )
+            .await?;
+        parse_passkey_challenge(&result)
+    }
+    pub async fn passkey_login_finish(
+        &self,
+        challenge: &str,
+        ceremony: &str,
+        credential: Value,
+        device_label: Option<&str>,
+    ) -> Result<LoginSession, String> {
+        let label = device_label
+            .map(str::to_owned)
+            .unwrap_or_else(Self::default_device_label);
+        let result = self
+            .request(
+                reqwest::Method::POST,
+                "/api/login/passkey/finish",
+                Some(json!({
+                    "challenge": challenge,
+                    "ceremony": ceremony,
+                    "credential": credential,
+                    "device_label": label,
+                })),
+                None,
+            )
+            .await?;
+        parse_session_response(&result)
+    }
+    pub async fn passkey_list(&self, token: &str) -> Result<Vec<(Uuid, String, i64)>, String> {
+        let result = self
+            .request(reqwest::Method::GET, "/api/passkeys", None, Some(token))
+            .await?;
+        result["passkeys"]
+            .as_array()
+            .ok_or("invalid server response")?
+            .iter()
+            .map(|row| {
+                Ok((
+                    identifier(&row["id"])?,
+                    row["label"]
+                        .as_str()
+                        .ok_or("invalid server response")?
+                        .to_owned(),
+                    integer(row, "created_unix")?,
+                ))
+            })
+            .collect()
+    }
+    pub async fn passkey_registration_start(
+        &self,
+        token: &str,
+        totp_code: &str,
+    ) -> Result<(Value, Zeroizing<String>), String> {
+        let result = self
+            .request(
+                reqwest::Method::POST,
+                "/api/passkeys/register/start",
+                Some(json!({ "code": totp_code })),
+                Some(token),
+            )
+            .await?;
+        parse_passkey_challenge(&result)
+    }
+    pub async fn passkey_registration_finish(
+        &self,
+        token: &str,
+        ceremony: &str,
+        credential: Value,
+        label: &str,
+    ) -> Result<Uuid, String> {
+        let result = self
+            .request(
+                reqwest::Method::POST,
+                "/api/passkeys/register/finish",
+                Some(json!({ "ceremony": ceremony, "credential": credential, "label": label })),
+                Some(token),
+            )
+            .await?;
+        identifier(&result["id"])
+    }
+    pub async fn passkey_revoke(&self, token: &str, id: Uuid, totp_code: &str) -> Result<(), String> {
+        self.request(
+            reqwest::Method::DELETE,
+            &format!("/api/passkeys/{id}"),
+            Some(json!({ "code": totp_code })),
+            Some(token),
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn passkey_revoke_start(
+        &self,
+        token: &str,
+        id: Uuid,
+    ) -> Result<(Value, Zeroizing<String>), String> {
+        let result = self
+            .request(
+                reqwest::Method::POST,
+                &format!("/api/passkeys/{id}/revoke/passkey/start"),
+                None,
+                Some(token),
+            )
+            .await?;
+        parse_passkey_challenge(&result)
+    }
+    pub async fn passkey_revoke_finish(
+        &self,
+        token: &str,
+        id: Uuid,
+        ceremony: &str,
+        credential: Value,
+    ) -> Result<(), String> {
+        self.request(
+            reqwest::Method::POST,
+            &format!("/api/passkeys/{id}/revoke/passkey/finish"),
+            Some(json!({ "ceremony": ceremony, "credential": credential })),
+            Some(token),
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn passkey_add_verify_start(
+        &self,
+        token: &str,
+    ) -> Result<(Value, Zeroizing<String>), String> {
+        let result = self
+            .request(
+                reqwest::Method::POST,
+                "/api/passkeys/add/passkey/verify/start",
+                None,
+                Some(token),
+            )
+            .await?;
+        parse_passkey_challenge(&result)
+    }
+    pub async fn passkey_add_verify_finish(
+        &self,
+        token: &str,
+        ceremony: &str,
+        credential: Value,
+    ) -> Result<Zeroizing<String>, String> {
+        let result = self
+            .request(
+                reqwest::Method::POST,
+                "/api/passkeys/add/passkey/verify/finish",
+                Some(json!({ "ceremony": ceremony, "credential": credential })),
+                Some(token),
+            )
+            .await?;
+        Ok(Zeroizing::new(
+            result["grant"]
+                .as_str()
+                .ok_or("invalid server response")?
+                .to_owned(),
+        ))
+    }
+    pub async fn passkey_add_register_start(
+        &self,
+        token: &str,
+        grant: &str,
+    ) -> Result<(Value, Zeroizing<String>), String> {
+        let result = self
+            .request(
+                reqwest::Method::POST,
+                "/api/passkeys/add/passkey/register/start",
+                Some(json!({ "grant": grant })),
+                Some(token),
+            )
+            .await?;
+        parse_passkey_challenge(&result)
+    }
+    pub async fn passkey_add_register_finish(
+        &self,
+        token: &str,
+        grant: &str,
+        ceremony: &str,
+        credential: Value,
+        label: &str,
+    ) -> Result<Uuid, String> {
+        let result = self
+            .request(
+                reqwest::Method::POST,
+                "/api/passkeys/add/passkey/register/finish",
+                Some(json!({ "grant": grant, "ceremony": ceremony, "credential": credential, "label": label })),
+                Some(token),
+            )
+            .await?;
+        identifier(&result["id"])
+    }
+}
+
+fn parse_session_response(value: &Value) -> Result<LoginSession, String> {
+    Ok(LoginSession {
+        id: identifier(&value["session_id"])?,
+        token: Zeroizing::new(
+            value["session_token"]
+                .as_str()
+                .ok_or("invalid server response")?
+                .to_owned(),
+        ),
+    })
+}
+
+fn parse_passkey_challenge(value: &Value) -> Result<(Value, Zeroizing<String>), String> {
+    let options = value.get("options").cloned().ok_or("invalid server response")?;
+    if options.is_null() {
+        return Err("invalid server response".into());
+    }
+    let ceremony = Zeroizing::new(
+        value["ceremony"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("invalid server response")?
+            .to_owned(),
+    );
+    Ok((options, ceremony))
+}
+
+fn parse_dream_config(value: &Value) -> Result<DreamConfigStatus, String> {
+    Ok(DreamConfigStatus {
+        owner_id: identifier(&value["owner_id"])?,
+        enabled: value["enabled"]
+            .as_bool()
+            .ok_or("invalid server response")?,
+        interval_seconds: integer(value, "interval_seconds")?,
+        next_due_unix: value["next_due_unix"].as_i64(),
+        last_run_unix: value["last_run_unix"].as_i64(),
+    })
 }

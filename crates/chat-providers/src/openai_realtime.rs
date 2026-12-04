@@ -1070,6 +1070,25 @@ mod native {
         }
     }
 
+    pub async fn create_realtime_client_secret(
+        model: &Model,
+        key: String,
+        config: &AudioSessionConfig,
+    ) -> Result<ClientSecret, Error> {
+        if !supports_model(model) {
+            return Err(Error::InvalidModel);
+        }
+        let url = realtime_client_secret_endpoint(model)?;
+        let update = config.update_event()?;
+        let mut session = update["session"].clone();
+        session["model"] = json!(model.model_id);
+        let body = json!({
+            "expires_after": { "anchor": "created_at", "seconds": 60 },
+            "session": session,
+        });
+        post_client_secret(url, key, &body).await
+    }
+
     pub async fn create_translation_client_secret(
         model: &Model,
         key: String,
@@ -1136,8 +1155,8 @@ mod native {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    Connection, Receiver, Sender, Socket, create_transcription_client_secret,
-    create_translation_client_secret,
+    Connection, Receiver, Sender, Socket, create_realtime_client_secret,
+    create_transcription_client_secret, create_translation_client_secret,
 };
 
 #[cfg(target_arch = "wasm32")]

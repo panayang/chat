@@ -44,7 +44,7 @@ pub fn web_content_policy(dir: &std::path::Path) -> Result<axum::http::HeaderVal
         .0;
     let hash = STANDARD.encode(Sha256::digest(body.as_bytes()));
     let policy = format!(
-        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'sha256-{hash}'; style-src 'self' 'unsafe-inline'; connect-src 'self' https://api.openai.com https://api.deepseek.com https://apihub.agnes-ai.com https://generativelanguage.googleapis.com wss://api.openai.com wss://api.deepseek.com; img-src 'self' blob: data: https:; media-src 'self' blob: https:; worker-src 'self' blob:; font-src 'self' data:; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'"
+        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'sha256-{hash}'; style-src 'self' 'unsafe-inline'; connect-src 'self' https://api.openai.com wss://api.openai.com https://api.deepseek.com wss://api.deepseek.com https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com https://apihub.agnes-ai.com https://api.agnes-ai.cn; img-src 'self' data: blob:; media-src 'self' data: blob:; worker-src 'self' blob:; font-src 'self' data:; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'"
     );
     axum::http::HeaderValue::from_str(&policy).map_err(|_| "invalid web policy".into())
 }
@@ -83,7 +83,13 @@ pub async fn serve(
                     let (mut parts, body) = request.into_parts();
                     let timeout = if parts.uri.path() == "/api/audio/transcriptions" {
                         Duration::from_secs(750)
-                    } else if parts.uri.path() == "/api/generate/images" {
+                    } else if parts.uri.path() == "/api/generate/stream" {
+                        Duration::from_secs(600)
+                    } else if matches!(
+                        parts.uri.path(),
+                        "/api/generate" | "/api/generate/images" | "/api/memory/dream"
+                    ) || parts.uri.path().starts_with("/api/tools/")
+                    {
                         Duration::from_secs(130)
                     } else {
                         REQUEST_TIMEOUT

@@ -123,7 +123,7 @@ async fn development_client_uses_http3_and_rejects_untrusted_certificates() {
                 assert_eq!(headers.get("authorization").unwrap(), "Bearer test-token");
                 Json(
                     json!({"name":"test model", "model_id":"test-model", "quote_id":quote,
-                "reservation_microusd":100, "settlement":"manual"}),
+                "reservation_microusd":100, "settlement":"auto"}),
                 )
             }),
         ).route("/api/account", get(|| async move {
@@ -135,7 +135,7 @@ async fn development_client_uses_http3_and_rejects_untrusted_certificates() {
             assert!(authorization == "Bearer test-token" || authorization == "Bearer truncated-token");
             assert_eq!(headers.get("accept").unwrap(), "text/event-stream");
             let delta = json!({"type":"delta", "kind":"text", "text":"hello"});
-            let done = json!({"type":"completed", "request_id":body["request_id"], "settlement":"manual", "reserved_microusd":100, "text":"hello", "refusal":null, "incomplete":false});
+            let done = json!({"type":"completed", "request_id":body["request_id"], "settlement":"auto", "actual_microusd":0, "reserved_microusd":100, "text":"hello", "refusal":null, "incomplete":false});
             let body = format!("data: {delta}\n\ndata: {done}\n\n");
             let length = body.len() + if authorization == "Bearer truncated-token" { 10 } else { 0 };
             ([("content-type", "text/event-stream".to_owned()), ("content-length", length.to_string())], body)
@@ -715,7 +715,36 @@ async fn http3_client_auth_sync_stream_and_revoke() {
         assert_eq!(provisional, "provisional");
         assert_eq!(result.text, "final answer");
         assert_eq!(provider.0.load(Ordering::SeqCst), 1);
-        assert_eq!(client.budget(&session.token).await.unwrap().user.reserved_microusd, 200_000);
+        assert_eq!(result.actual_microusd, Some(0));
+        assert_eq!(client.budget(&session.token).await.unwrap().user.reserved_microusd, 0);
+        // Verify HTTP/3 accepts >4 KiB payloads for /api/memory and /api/skills cleanly.
+        let mut memory = chat_core::memory::MemoryStore::new(pending.user_id);
+        memory.set_enabled(true).unwrap();
+        let big_fact = "y".repeat(6000);
+        memory
+            .user_upsert(
+                None,
+                chat_core::memory::FactInput {
+                    category: "preference".into(),
+                    text: big_fact,
+                    tags: Default::default(),
+                },
+            )
+            .unwrap();
+        let mem_rev = client.save_memory(&session.token, &memory, None).await.unwrap();
+        let (loaded_rev, loaded_mem) = client.load_memory(&session.token, pending.user_id).await.unwrap();
+        assert_eq!(loaded_rev, mem_rev);
+        assert!(loaded_mem.to_json().unwrap().len() > 6000);
+        let mut skills = chat_core::skills::SkillLibrary::default();
+        skills.upsert("large".into(), "s".repeat(6000)).unwrap();
+        let sk_rev = client
+            .save_skills(&session.token, &skills.to_toml().unwrap(), None)
+            .await
+            .unwrap();
+        let (loaded_sk_rev, _) = client.load_skills(&session.token).await.unwrap();
+        assert_eq!(loaded_sk_rev, sk_rev);
+        client.delete_memory(&session.token, Some(mem_rev)).await.unwrap();
+        client.delete_skills(&session.token, Some(sk_rev)).await.unwrap();
         assert!(!client.security_events(&session.token, None).await.unwrap().items.is_empty());
         client.revoke_session(&session.token, session.id).await.unwrap();
         assert!(client.account_id(&session.token).await.is_err());
@@ -901,4 +930,158 @@ async fn chrome_loads_leptos_app_from_the_tls_bootstrap() {
         "application did not mount: {}",
         dom.chars().take(1000).collect::<String>()
     );
+}
+
+#[tokio::test]
+#[ignore = "requires CHAT_TEST_DATABASE_URL pointing to a disposable database"]
+async fn h3_piv_mtls_and_session_rotation_work_end_to_end() {
+    use chat_server::transport::quic_server_config_with_piv;
+    use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+    use std::time::Duration;
+
+    tokio::time::timeout(Duration::from_secs(40), async {
+        let url = std::env::var("CHAT_TEST_DATABASE_URL").expect("disposable database required");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(12)
+            .connect(&url)
+            .await
+            .unwrap();
+        let auth = chat_auth::Registration::new(pool.clone(), [81; 32]);
+        auth.migrate().await.unwrap();
+        let store = chat_store::Store::new(pool.clone(), auth.clone(), [82; 32]);
+        store.migrate().await.unwrap();
+        let ledger = chat_budget::Ledger::new(pool.clone());
+        ledger.migrate().await.unwrap();
+
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        ca_params.distinguished_name.push(DnType::CommonName, "Test PIV CA");
+        let ca_kp = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
+        let issuer = Issuer::from_params(&ca_params, &ca_kp);
+
+        let mut leaf_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        leaf_params.distinguished_name.push(DnType::CommonName, "alice.piv@apich.org");
+        let leaf_kp = KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_kp, &issuer).unwrap();
+
+        let (srv_cert, srv_key) = certificate();
+        let config = quic_server_config_with_piv(
+            vec![srv_cert.clone()],
+            srv_key,
+            KeyExchangePolicy::RequireHybrid,
+            vec![ca_cert.der().clone()],
+        )
+        .unwrap();
+        let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = endpoint.local_addr().unwrap().port();
+        let app = chat_server::router(
+            chat_server::AppState::new(auth.clone(), port)
+                .with_store(store)
+                .with_ledger(ledger),
+        );
+        let server = tokio::spawn(chat_server::h3_loopback::serve(endpoint.clone(), app));
+
+        let client = chat_client::DevelopmentClient::new_h3(port, srv_cert.as_ref())
+            .unwrap()
+            .with_piv_identity(
+                vec![leaf_cert.der().to_vec(), ca_cert.der().to_vec()],
+                &leaf_kp.serialize_der(),
+            )
+            .unwrap();
+        let invite = auth.create_invite(600).await.unwrap();
+        let pending = client
+            .register(&invite, "piv_h3_user", "Very long PIV test passphrase 102938!")
+            .await
+            .unwrap();
+        let secret = client.start_totp(&pending).await.unwrap();
+        let secret_bytes = data_encoding::BASE32_NOPAD.decode(secret.as_bytes()).unwrap();
+        let now: i64 =
+            sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp()))::bigint")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let code = chat_auth::totp_sha512(&secret_bytes, now as u64).unwrap();
+        client
+            .confirm_totp(&pending, std::str::from_utf8(&code).unwrap())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE auth_users SET last_totp_counter=floor(extract(epoch from clock_timestamp())/30)::bigint-1 WHERE id=$1")
+            .bind(pending.user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let challenge = client
+            .password("piv_h3_user", "Very long PIV test passphrase 102938!")
+            .await
+            .unwrap();
+        let now: i64 =
+            sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp()))::bigint")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let code = chat_auth::totp_sha512(&secret_bytes, now as u64).unwrap();
+        let session = client
+            .totp(&challenge, std::str::from_utf8(&code).unwrap())
+            .await
+            .unwrap();
+
+        sqlx::query("UPDATE auth_users SET last_totp_counter=floor(extract(epoch from clock_timestamp())/30)::bigint-1 WHERE id=$1")
+            .bind(pending.user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let now: i64 =
+            sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp()))::bigint")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let step_up = chat_auth::totp_sha512(&secret_bytes, now as u64).unwrap();
+        let piv_id = client
+            .enroll_piv(
+                &session.token,
+                "YubiKey H3 PIV",
+                None,
+                None,
+                Some(std::str::from_utf8(&step_up).unwrap()),
+            )
+            .await
+            .unwrap();
+        let list = client.list_piv(&session.token).await.unwrap();
+        assert_eq!(list["credentials"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            list["credentials"][0]["subject_cn"],
+            "alice.piv@apich.org"
+        );
+
+        let piv_session = client
+            .login_piv(Some("piv_h3_user"), Some("Hardware PIV Token"))
+            .await
+            .unwrap();
+        assert_eq!(
+            client.account_id(&piv_session.token).await.unwrap(),
+            pending.user_id
+        );
+        let events = client.security_events(&piv_session.token, None).await.unwrap();
+        assert!(events
+            .items
+            .iter()
+            .any(|ev| ev.kind == chat_client::SecurityEventKind::PivAdded));
+
+        client.revoke_piv(&piv_session.token, piv_id).await.unwrap();
+        assert!(
+            client
+                .login_piv(Some("piv_h3_user"), Some("Revoked Token"))
+                .await
+                .is_err()
+        );
+
+        endpoint.close(0u32.into(), b"piv test complete");
+        server.await.unwrap().unwrap();
+        pool.close().await;
+    })
+    .await
+    .expect("H3 PIV integration test timed out");
 }

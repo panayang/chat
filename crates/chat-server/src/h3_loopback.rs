@@ -18,9 +18,10 @@ use tokio::sync::Semaphore;
 use tower::ServiceExt;
 
 const MAX_BODY: usize = chat_core::conversation::MAX_IMPORT_BYTES + 65_536;
-const MAX_CONNECTIONS: usize = 16;
-const MAX_REQUESTS: usize = 32;
+const MAX_CONNECTIONS: usize = 64;
+const MAX_REQUESTS: usize = 128;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const STREAM_FRAME_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_STREAM_LIFETIME: Duration = Duration::from_secs(780);
 const BUFFER_UNIT: usize = 4096;
 const MAX_BUFFERED_REQUEST_BYTES: usize = 32 * 1024 * 1024;
@@ -31,7 +32,10 @@ fn request_body_limit(path: &str) -> usize {
         crate::GATEWAY_BODY_LIMIT
     } else if path == "/api/audio/transcriptions" {
         crate::ASR_BODY_LIMIT
-    } else if path == "/api/generate/images"
+    } else if matches!(
+        path,
+        "/api/generate/images" | "/api/memory" | "/api/skills" | "/api/memory/dream"
+    ) || path.starts_with("/api/tools/")
         || path
             .strip_prefix("/api/conversations/")
             .is_some_and(|suffix| {
@@ -40,6 +44,10 @@ fn request_body_limit(path: &str) -> usize {
             })
     {
         MAX_BODY
+    } else if path == "/api/piv" {
+        32 * 1024
+    } else if path == "/api/live/ephemeral" {
+        64 * 1024
     } else if matches!(
         path,
         "/api/mfa/passkey/start"
@@ -188,9 +196,16 @@ async fn serve_inner(
                             finished: false,
                         };
                         let (mut parts, ()) = request.into_parts();
+                        let streaming = parts.uri.path() == "/api/generate/stream";
                         let deadline = if parts.uri.path() == "/api/audio/transcriptions" {
                             tokio::time::Instant::now() + Duration::from_secs(750)
-                        } else if parts.uri.path() == "/api/generate/images" {
+                        } else if streaming {
+                            tokio::time::Instant::now() + Duration::from_secs(600)
+                        } else if matches!(
+                            parts.uri.path(),
+                            "/api/generate" | "/api/generate/images" | "/api/memory/dream"
+                        ) || parts.uri.path().starts_with("/api/tools/")
+                        {
                             tokio::time::Instant::now() + Duration::from_secs(130)
                         } else {
                             deadline
@@ -288,10 +303,15 @@ async fn serve_inner(
                         ) {
                             return;
                         }
+                        let frame_timeout = if streaming {
+                            STREAM_FRAME_TIMEOUT
+                        } else {
+                            REQUEST_TIMEOUT
+                        };
                         let mut sent = 0usize;
                         loop {
                             let frame =
-                                match tokio::time::timeout(REQUEST_TIMEOUT, body.frame()).await {
+                                match tokio::time::timeout(frame_timeout, body.frame()).await {
                                     Ok(Some(Ok(frame))) => frame,
                                     Ok(None) => break,
                                     _ => {
@@ -358,6 +378,11 @@ mod tests {
         assert_eq!(request_body_limit("/api/register"), 4096);
         assert_eq!(request_body_limit("/api/generate/stream"), 128 * 1024);
         assert_eq!(request_body_limit("/api/generate/images"), MAX_BODY);
+        assert_eq!(request_body_limit("/api/memory"), MAX_BODY);
+        assert_eq!(request_body_limit("/api/skills"), MAX_BODY);
+        assert_eq!(request_body_limit("/api/tools/search"), MAX_BODY);
+        assert_eq!(request_body_limit("/api/piv"), 32 * 1024);
+        assert_eq!(request_body_limit("/api/live/ephemeral"), 64 * 1024);
         assert_eq!(
             request_body_limit("/api/audio/transcriptions"),
             crate::ASR_BODY_LIMIT

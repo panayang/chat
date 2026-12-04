@@ -1,13 +1,15 @@
-//! Loopback-development model gateway. Costs remain reserved pending manual reconciliation.
+//! Model gateway supporting OpenAI, DeepSeek, Google Gemini, and Agnes AI.
+//! All inputs are validated before budget reservation; successful calls auto-settle
+//! against configured TOML model pricing while pre-dispatch rejections release funds.
 use chat_auth::Registration;
 use chat_budget::{DispatchError, Ledger};
 use chat_core::{
-    AnswerLanguage, Capability, Modality, Model,
-    conversation::{Content, Conversation, Role},
+    AnswerLanguage, Capability, Catalog, Modality, Model, UsageMetrics,
+    conversation::{Content, Conversation, MemoryPolicy, Role},
 };
 use chat_providers::{
-    DeltaKind, Error as ProviderError, GenerationOptions, Image, ImageResolver, Protocol, Response,
-    ResponsesClient,
+    DeltaKind, Error as ProviderError, GenerationOptions, Image, ImageResolver, Response,
+    ResponsesClient, Usage, agnes::AgnesClient, gemini::GeminiClient,
 };
 use serde_json::{Value, json};
 use std::{
@@ -26,6 +28,8 @@ pub struct GatewaySet {
     usages: std::collections::BTreeMap<String, Gateway>,
     audio: std::collections::BTreeMap<String, AsrGateway>,
     tools: std::collections::BTreeMap<String, ToolGateway>,
+    live: std::collections::BTreeMap<String, LiveGateway>,
+    catalog: Option<Catalog>,
 }
 
 /// Shared immutable snapshots; replacement never mutates an in-flight request.
@@ -58,6 +62,8 @@ impl GatewaySet {
             usages,
             audio: Default::default(),
             tools: Default::default(),
+            live: Default::default(),
+            catalog: None,
         })
     }
     pub fn get(&self, usage: &str) -> Option<&Gateway> {
@@ -78,6 +84,21 @@ impl GatewaySet {
         self.tools
             .iter()
             .map(|(key, gateway)| (key.as_str(), gateway))
+    }
+    pub fn live(&self, usage: &str) -> Option<&LiveGateway> {
+        self.live.get(usage)
+    }
+    pub fn live_iter(&self) -> impl Iterator<Item = (&str, &LiveGateway)> {
+        self.live
+            .iter()
+            .map(|(key, gateway)| (key.as_str(), gateway))
+    }
+    pub fn catalog(&self) -> Option<&Catalog> {
+        self.catalog.as_ref()
+    }
+    pub fn with_catalog(mut self, catalog: Catalog) -> Self {
+        self.catalog = Some(catalog);
+        self
     }
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Gateway)> {
         self.usages
@@ -108,15 +129,14 @@ struct RoutePolicy {
     max_output_tokens: u32,
 }
 
-/// Resolve chat and ASR usages from the validated model catalog. Secrets are obtained
-/// from operator-selected environment variables or protected files, never from the API.
+/// Resolve chat, ASR, tool, and live usages from the validated model catalog.
 pub enum KeySource<'a> {
     Environment(&'a str),
     File(&'a std::path::Path),
 }
 pub fn from_policy_toml(
     source: &str,
-    catalog: &chat_core::Catalog,
+    catalog: &Catalog,
     ledger: Ledger,
     mut key: impl FnMut(KeySource<'_>) -> Option<zeroize::Zeroizing<String>>,
 ) -> Result<GatewaySet, &'static str> {
@@ -130,6 +150,7 @@ pub fn from_policy_toml(
     let mut gateways = std::collections::BTreeMap::new();
     let mut audio = std::collections::BTreeMap::new();
     let mut tools = std::collections::BTreeMap::new();
+    let mut live = std::collections::BTreeMap::new();
     for (usage, entry) in policy.usages {
         if !valid_usage(&usage) {
             return Err("invalid gateway policy");
@@ -200,13 +221,156 @@ pub fn from_policy_toml(
                     )?,
                 );
             }
-            _ => return Err("gateway usage is not a supported route"),
+            Capability::Live | Capability::Translation => {
+                live.insert(
+                    usage,
+                    LiveGateway::fixed(
+                        ledger.clone(),
+                        route.capability,
+                        model,
+                        secret.to_string(),
+                        entry.max_microusd,
+                    )?,
+                );
+            }
         }
     }
     let mut set = GatewaySet::new(gateways)?;
     set.audio = audio;
     set.tools = tools;
+    set.live = live;
+    set.catalog = Some(catalog.clone());
     Ok(set)
+}
+
+async fn ensure_default_user_account(ledger: &Ledger, user: Uuid) -> Result<(), GatewayError> {
+    if let Some(default_limit) = ledger
+        .default_user_limit()
+        .await
+        .map_err(|e| GatewayError::Budget(DispatchError::Reservation(e)))?
+    {
+        ledger
+            .ensure_user_account(user, default_limit)
+            .await
+            .map_err(|e| GatewayError::Budget(DispatchError::Reservation(e)))?;
+    }
+    Ok(())
+}
+
+async fn reserve_session_prompt(
+    ledger: &Ledger,
+    session: (&Registration, &str),
+    request_id: Uuid,
+    max_cost: i64,
+    conversation_id: Uuid,
+    leaf: Uuid,
+) -> Result<Uuid, GatewayError> {
+    let (_, user) = session
+        .0
+        .authenticate_session(session.1)
+        .await
+        .map_err(GatewayError::Auth)?;
+    ensure_default_user_account(ledger, user).await?;
+    let mut tx = ledger
+        .begin_transaction()
+        .await
+        .map_err(|e| GatewayError::Budget(DispatchError::Reservation(e)))?;
+    let (_, locked_user) = session
+        .0
+        .lock_session(&mut tx, session.1)
+        .await
+        .map_err(GatewayError::Auth)?;
+    Ledger::reserve_and_mark_prompt(&mut tx, request_id, locked_user, max_cost, conversation_id, leaf)
+        .await
+        .map_err(|e| GatewayError::Budget(DispatchError::Reservation(e)))?;
+    tx.commit()
+        .await
+        .map_err(|_| GatewayError::Budget(DispatchError::DispatchMark(chat_budget::Error::Database)))?;
+    Ok(locked_user)
+}
+
+async fn reserve_session_tool(
+    ledger: &Ledger,
+    session: (&Registration, &str),
+    request_id: Uuid,
+    max_cost: i64,
+) -> Result<Uuid, GatewayError> {
+    let (_, user) = session
+        .0
+        .authenticate_session(session.1)
+        .await
+        .map_err(GatewayError::Auth)?;
+    ensure_default_user_account(ledger, user).await?;
+    let mut tx = ledger
+        .begin_transaction()
+        .await
+        .map_err(|e| GatewayError::Budget(DispatchError::Reservation(e)))?;
+    let (_, locked_user) = session
+        .0
+        .lock_session(&mut tx, session.1)
+        .await
+        .map_err(GatewayError::Auth)?;
+    Ledger::reserve_and_mark_tool(&mut tx, request_id, locked_user, max_cost)
+        .await
+        .map_err(|e| GatewayError::Budget(DispatchError::Reservation(e)))?;
+    tx.commit()
+        .await
+        .map_err(|_| GatewayError::Budget(DispatchError::DispatchMark(chat_budget::Error::Database)))?;
+    Ok(locked_user)
+}
+
+fn is_deterministic_pre_dispatch_error(err: &ProviderError) -> bool {
+    matches!(
+        err,
+        ProviderError::InvalidEndpoint
+            | ProviderError::InvalidKey
+            | ProviderError::InvalidModel
+            | ProviderError::InvalidInput
+            | ProviderError::UnsupportedProtocol
+            | ProviderError::UnsupportedAttachment
+            | ProviderError::AttachmentUnavailable
+            | ProviderError::UnsupportedInputHistory
+            | ProviderError::RequestTooLarge
+            | ProviderError::Http(400..=429)
+    )
+}
+
+fn metrics_from_usage(usage: Option<&Usage>) -> UsageMetrics {
+    let u = usage.cloned().unwrap_or(Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+    });
+    UsageMetrics {
+        input_tokens: u.input_tokens,
+        output_tokens: u.output_tokens,
+        ..Default::default()
+    }
+}
+
+async fn settle_or_release<T>(
+    ledger: &Ledger,
+    model: &Model,
+    request_id: Uuid,
+    user: Uuid,
+    _max_cost: i64,
+    result: Result<(T, UsageMetrics), ProviderError>,
+) -> Result<(T, i64), GatewayError> {
+    match result {
+        Ok((value, metrics)) => {
+            let cost = model.pricing.estimate_microusd(metrics).max(0);
+            ledger
+                .settle_auto(request_id, user, cost)
+                .await
+                .map_err(|_| GatewayError::Budget(DispatchError::UnknownOutcome))?;
+            Ok((value, cost))
+        }
+        Err(err) => {
+            if is_deterministic_pre_dispatch_error(&err) {
+                let _ = ledger.release_on_failure(request_id, user).await;
+            }
+            Err(GatewayError::Budget(DispatchError::UnknownOutcome))
+        }
+    }
 }
 
 /// A configured ASR route. Credentials and upstream endpoint remain server-side.
@@ -224,6 +388,7 @@ pub struct AsrResult {
     pub languages: Vec<String>,
     pub usage: Option<serde_json::Value>,
     pub provider_request_id: Option<String>,
+    pub actual_microusd: i64,
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -247,24 +412,26 @@ impl AsrGateway {
     ) -> Result<Self, &'static str> {
         if max_cost <= 0
             || key.trim().is_empty()
-            || !model.input.contains(&Modality::Audio)
-            || !model.output.contains(&Modality::Text)
-            || (model.protocol == "deepseek_asr"
-                && model.endpoint.as_deref() != Some("/v1/tools/asr"))
-            || !(chat_providers::supports(&model, Capability::Asr)
-                || chat_providers::openai_transcription::supports_model(&model))
+            || !chat_providers::supports(&model, Capability::Asr)
         {
             return Err("invalid ASR policy");
         }
-        if chat_providers::openai_transcription::supports_model(&model) {
-            chat_providers::openai_transcription::Client::new(key.clone())
+        match model.protocol.as_str() {
+            "openai_transcription" => {
+                chat_providers::openai_transcription::Client::new(key.clone())
+                    .map_err(|_| "invalid ASR key")?;
+            }
+            "deepseek_asr" => {
+                chat_providers::deepseek_tools::DeepSeekTools::new(
+                    "https://api.deepseek.com/",
+                    key.clone(),
+                )
                 .map_err(|_| "invalid ASR key")?;
-        } else {
-            chat_providers::deepseek_tools::DeepSeekTools::new(
-                "https://api.deepseek.com/",
-                key.clone(),
-            )
-            .map_err(|_| "invalid ASR key")?;
+            }
+            "gemini_asr" => {
+                GeminiClient::new(key.clone()).map_err(|_| "invalid ASR key")?;
+            }
+            _ => return Err("unsupported ASR protocol"),
         }
         Ok(Self {
             ledger,
@@ -296,87 +463,133 @@ impl AsrGateway {
         audio: zeroize::Zeroizing<Vec<u8>>,
         options: AsrOptions,
     ) -> Result<AsrResult, GatewayError> {
-        let openai = chat_providers::openai_transcription::supports_model(&self.model);
+        use chat_providers::openai_transcription::AudioFormat;
         let format = match options.format.as_str() {
-            "flac" => chat_providers::openai_transcription::AudioFormat::Flac,
-            "mp3" => chat_providers::openai_transcription::AudioFormat::Mp3,
-            "mp4" => chat_providers::openai_transcription::AudioFormat::Mp4,
-            "mpeg" => chat_providers::openai_transcription::AudioFormat::Mpeg,
-            "mpga" => chat_providers::openai_transcription::AudioFormat::Mpga,
-            "m4a" => chat_providers::openai_transcription::AudioFormat::M4a,
-            "ogg" => chat_providers::openai_transcription::AudioFormat::Ogg,
-            "wav" => chat_providers::openai_transcription::AudioFormat::Wav,
-            "webm" => chat_providers::openai_transcription::AudioFormat::Webm,
+            "flac" => AudioFormat::Flac,
+            "mp3" => AudioFormat::Mp3,
+            "mp4" => AudioFormat::Mp4,
+            "mpeg" => AudioFormat::Mpeg,
+            "mpga" => AudioFormat::Mpga,
+            "m4a" => AudioFormat::M4a,
+            "ogg" => AudioFormat::Ogg,
+            "wav" => AudioFormat::Wav,
+            "webm" => AudioFormat::Webm,
             _ => return Err(GatewayError::Invalid),
-        };
-        let opts = chat_providers::openai_transcription::Options {
-            prompt: options.prompt,
-            keywords: options.keywords,
-            languages: options.languages,
-            temperature: options.temperature,
         };
         if audio.is_empty()
             || audio.len() > chat_providers::openai_transcription::MAX_FILE_BYTES
-            || opts.validate().is_err()
         {
             return Err(GatewayError::Invalid);
         }
-        if !openai
-            && (opts.prompt.is_some()
-                || !opts.keywords.is_empty()
-                || !opts.languages.is_empty()
-                || opts.temperature.is_some()
-                || chat_providers::audio::validate_asr(&audio).is_err())
-        {
+        let opts = chat_providers::openai_transcription::Options {
+            prompt: options.prompt.clone(),
+            keywords: options.keywords.clone(),
+            languages: options.languages.clone(),
+            temperature: options.temperature,
+        };
+        if self.model.protocol == "openai_transcription" {
+            if opts.validate().is_err() {
+                return Err(GatewayError::Invalid);
+            }
+        } else if self.model.protocol == "deepseek_asr" {
+            if options.prompt.is_some()
+                || !options.keywords.is_empty()
+                || !options.languages.is_empty()
+                || options.temperature.is_some()
+                || chat_providers::audio::validate_asr(&audio).is_err()
+            {
+                return Err(GatewayError::Invalid);
+            }
+        } else if self.model.protocol == "gemini_asr" && audio.len() > 14 * 1024 * 1024 {
             return Err(GatewayError::Invalid);
         }
-        let mut tx = self
-            .ledger
-            .begin_transaction()
-            .await
-            .map_err(|e| GatewayError::Budget(DispatchError::Reservation(e)))?;
-        let (_, user) = session
-            .0
-            .lock_session(&mut tx, session.1)
-            .await
-            .map_err(GatewayError::Auth)?;
-        Ledger::reserve_and_mark_tool(&mut tx, request, user, self.max_cost)
-            .await
-            .map_err(|e| GatewayError::Budget(DispatchError::Reservation(e)))?;
-        tx.commit().await.map_err(|_| {
-            GatewayError::Budget(DispatchError::DispatchMark(chat_budget::Error::Database))
-        })?;
-        let result = if openai {
-            let client = chat_providers::openai_transcription::Client::new(self.key.to_string())
-                .map_err(|_| GatewayError::Budget(DispatchError::UnknownOutcome))?;
-            client
-                .transcribe(&self.model, audio, format, &opts)
-                .await
-                .map(|r| AsrResult {
-                    text: r.text,
-                    duration_ms: None,
-                    languages: r.languages.into_iter().map(|l| l.code).collect(),
-                    usage: r.usage,
-                    provider_request_id: None,
-                })
-        } else {
-            let client = chat_providers::deepseek_tools::DeepSeekTools::new(
+
+        let user = reserve_session_tool(&self.ledger, session, request, self.max_cost).await?;
+        let upstream: Result<(AsrResult, UsageMetrics), ProviderError> = match self.model.protocol.as_str() {
+            "openai_transcription" => {
+                let client =
+                    chat_providers::openai_transcription::Client::new(self.key.to_string());
+                match client {
+                    Err(e) => Err(e),
+                    Ok(c) => c.transcribe(&self.model, audio, format, &opts).await.map(|r| {
+                        let m = UsageMetrics {
+                            seconds: 1,
+                            requests: 1,
+                            ..Default::default()
+                        };
+                        (
+                            AsrResult {
+                                text: r.text,
+                                duration_ms: None,
+                                languages: r.languages.into_iter().map(|l| l.code).collect(),
+                                usage: r.usage,
+                                provider_request_id: None,
+                                actual_microusd: 0,
+                            },
+                            m,
+                        )
+                    }),
+                }
+            }
+            "gemini_asr" => match GeminiClient::new(self.key.to_string()) {
+                Err(e) => Err(e),
+                Ok(c) => {
+                    let (_, mime) = format.file_metadata();
+                    let gopts = chat_providers::gemini::TranscribeOptions {
+                        mime_type: mime.into(),
+                        smart_transcription: true,
+                        custom_vocabulary: options.keywords,
+                        diarization: false,
+                        prompt: options.prompt,
+                    };
+                    c.transcribe(&self.model, &audio, &gopts).await.map(|r| {
+                        let m = metrics_from_usage(r.usage.as_ref());
+                        (
+                            AsrResult {
+                                text: r.text,
+                                duration_ms: None,
+                                languages: Vec::new(),
+                                usage: r.usage.map(|u| {
+                                    json!({"input_tokens": u.input_tokens, "output_tokens": u.output_tokens})
+                                }),
+                                provider_request_id: None,
+                                actual_microusd: 0,
+                            },
+                            m,
+                        )
+                    })
+                }
+            },
+            _ => match chat_providers::deepseek_tools::DeepSeekTools::new(
                 "https://api.deepseek.com/",
                 self.key.to_string(),
-            )
-            .map_err(|_| GatewayError::Budget(DispatchError::UnknownOutcome))?;
-            client
-                .transcribe(&self.model, "audio", audio.to_vec())
-                .await
-                .map(|r| AsrResult {
-                    text: r.text,
-                    duration_ms: Some(r.duration_ms),
-                    languages: Vec::new(),
-                    usage: None,
-                    provider_request_id: Some(r.request_id),
-                })
+            ) {
+                Err(e) => Err(e),
+                Ok(c) => c.transcribe(&self.model, "audio", audio.to_vec()).await.map(|r| {
+                    let m = UsageMetrics {
+                        seconds: r.duration_ms.div_ceil(1000).max(1),
+                        requests: 1,
+                        ..Default::default()
+                    };
+                    (
+                        AsrResult {
+                            text: r.text,
+                            duration_ms: Some(r.duration_ms),
+                            languages: Vec::new(),
+                            usage: None,
+                            provider_request_id: Some(r.request_id),
+                            actual_microusd: 0,
+                        },
+                        m,
+                    )
+                }),
+            },
         };
-        result.map_err(|_| GatewayError::Budget(DispatchError::UnknownOutcome))
+        let (mut res, cost) =
+            settle_or_release(&self.ledger, &self.model, request, user, self.max_cost, upstream)
+                .await?;
+        res.actual_microusd = cost;
+        Ok(res)
     }
 }
 
@@ -391,6 +604,11 @@ pub struct ToolGateway {
     quote_id: Uuid,
 }
 
+pub struct ToolOutput<T> {
+    pub value: T,
+    pub actual_microusd: i64,
+}
+
 impl ToolGateway {
     fn fixed(
         ledger: Ledger,
@@ -402,17 +620,25 @@ impl ToolGateway {
         if max_cost <= 0 || key.trim().is_empty() || !chat_providers::supports(&model, capability) {
             return Err("invalid tool policy");
         }
-        match capability {
-            Capability::Search | Capability::Ocr | Capability::Tts => {
+        match (capability, model.protocol.as_str()) {
+            (Capability::Search, "deepseek_search")
+            | (Capability::Ocr, "deepseek_ocr")
+            | (Capability::Tts, "deepseek_tts") => {
                 chat_providers::deepseek_tools::DeepSeekTools::new(
                     "https://api.deepseek.com/",
                     key.clone(),
                 )
                 .map_err(|_| "invalid tool key")?;
             }
-            Capability::ImageGeneration => {
+            (Capability::Tts, "gemini_tts") | (Capability::ImageGeneration, "gemini_images") => {
+                GeminiClient::new(key.clone()).map_err(|_| "invalid tool key")?;
+            }
+            (Capability::ImageGeneration, "openai_images") => {
                 chat_providers::openai_images::ImageClient::new(key.clone())
                     .map_err(|_| "invalid tool key")?;
+            }
+            (Capability::ImageGeneration, "agnes_images") => {
+                AgnesClient::new(key.clone()).map_err(|_| "invalid tool key")?;
             }
             _ => return Err("unsupported tool capability"),
         }
@@ -443,28 +669,6 @@ impl ToolGateway {
     pub fn max_cost(&self) -> i64 {
         self.max_cost
     }
-    async fn reserve(
-        &self,
-        session: (&Registration, &str),
-        request: Uuid,
-    ) -> Result<(), GatewayError> {
-        let mut tx = self
-            .ledger
-            .begin_transaction()
-            .await
-            .map_err(|e| GatewayError::Budget(DispatchError::Reservation(e)))?;
-        let (_, user) = session
-            .0
-            .lock_session(&mut tx, session.1)
-            .await
-            .map_err(GatewayError::Auth)?;
-        Ledger::reserve_and_mark_tool(&mut tx, request, user, self.max_cost)
-            .await
-            .map_err(|e| GatewayError::Budget(DispatchError::Reservation(e)))?;
-        tx.commit().await.map_err(|_| {
-            GatewayError::Budget(DispatchError::DispatchMark(chat_budget::Error::Database))
-        })
-    }
     pub async fn run_search(
         &self,
         session: (&Registration, &str),
@@ -472,8 +676,12 @@ impl ToolGateway {
         query: &str,
         count: u8,
         need_content: bool,
-    ) -> Result<chat_providers::deepseek_tools::SearchResponse, GatewayError> {
-        if self.capability != Capability::Search {
+    ) -> Result<ToolOutput<chat_providers::deepseek_tools::SearchResponse>, GatewayError> {
+        if self.capability != Capability::Search
+            || query.trim().is_empty()
+            || query.len() > 4096
+            || !(1..=20).contains(&count)
+        {
             return Err(GatewayError::Invalid);
         }
         let req = chat_providers::deepseek_tools::SearchRequest {
@@ -488,18 +696,29 @@ impl ToolGateway {
             self.key.to_string(),
         )
         .map_err(|_| GatewayError::Invalid)?;
-        self.reserve(session, request).await?;
-        client
-            .search(&self.model, &req)
-            .await
-            .map_err(|_| GatewayError::Budget(DispatchError::UnknownOutcome))
+        let user = reserve_session_tool(&self.ledger, session, request, self.max_cost).await?;
+        let res = client.search(&self.model, &req).await.map(|r| {
+            (
+                r,
+                UsageMetrics {
+                    requests: 1,
+                    ..Default::default()
+                },
+            )
+        });
+        let (value, actual_microusd) =
+            settle_or_release(&self.ledger, &self.model, request, user, self.max_cost, res).await?;
+        Ok(ToolOutput {
+            value,
+            actual_microusd,
+        })
     }
     pub async fn run_fetch(
         &self,
         session: (&Registration, &str),
         request: Uuid,
         url: &str,
-    ) -> Result<chat_providers::deepseek_tools::FetchResponse, GatewayError> {
+    ) -> Result<ToolOutput<chat_providers::deepseek_tools::FetchResponse>, GatewayError> {
         if self.capability != Capability::Search || !chat_providers::search::valid_url(url) {
             return Err(GatewayError::Invalid);
         }
@@ -508,11 +727,22 @@ impl ToolGateway {
             self.key.to_string(),
         )
         .map_err(|_| GatewayError::Invalid)?;
-        self.reserve(session, request).await?;
-        client
-            .fetch(&self.model, url)
-            .await
-            .map_err(|_| GatewayError::Budget(DispatchError::UnknownOutcome))
+        let user = reserve_session_tool(&self.ledger, session, request, self.max_cost).await?;
+        let res = client.fetch(&self.model, url).await.map(|r| {
+            (
+                r,
+                UsageMetrics {
+                    requests: 1,
+                    ..Default::default()
+                },
+            )
+        });
+        let (value, actual_microusd) =
+            settle_or_release(&self.ledger, &self.model, request, user, self.max_cost, res).await?;
+        Ok(ToolOutput {
+            value,
+            actual_microusd,
+        })
     }
     pub async fn run_ocr(
         &self,
@@ -520,33 +750,8 @@ impl ToolGateway {
         request: Uuid,
         bytes: Vec<u8>,
         purpose: chat_providers::deepseek_tools::OcrPurpose,
-    ) -> Result<chat_providers::deepseek_tools::OcrResponse, GatewayError> {
-        if self.capability != Capability::Ocr || bytes.is_empty() {
-            return Err(GatewayError::Invalid);
-        }
-        let client = chat_providers::deepseek_tools::DeepSeekTools::new(
-            "https://api.deepseek.com/",
-            self.key.to_string(),
-        )
-        .map_err(|_| GatewayError::Invalid)?;
-        self.reserve(session, request).await?;
-        client
-            .ocr(&self.model, "document", bytes, purpose)
-            .await
-            .map_err(|_| GatewayError::Budget(DispatchError::UnknownOutcome))
-    }
-    pub async fn run_tts(
-        &self,
-        session: (&Registration, &str),
-        request: Uuid,
-        text: &str,
-        voice: chat_providers::deepseek_tools::Voice,
-        format: chat_providers::deepseek_tools::AudioFormat,
-        filter_markdown: bool,
-    ) -> Result<chat_providers::deepseek_tools::Speech, GatewayError> {
-        if self.capability != Capability::Tts
-            || text.trim().is_empty()
-            || chat_providers::deepseek_tts_character_estimate(text) > 10_000
+    ) -> Result<ToolOutput<chat_providers::deepseek_tools::OcrResponse>, GatewayError> {
+        if self.capability != Capability::Ocr || bytes.is_empty() || bytes.len() > 40 * 1024 * 1024
         {
             return Err(GatewayError::Invalid);
         }
@@ -555,29 +760,410 @@ impl ToolGateway {
             self.key.to_string(),
         )
         .map_err(|_| GatewayError::Invalid)?;
-        self.reserve(session, request).await?;
-        client
-            .synthesize(&self.model, text, voice, format, filter_markdown)
-            .await
-            .map_err(|_| GatewayError::Budget(DispatchError::UnknownOutcome))
+        let user = reserve_session_tool(&self.ledger, session, request, self.max_cost).await?;
+        let res = client.ocr(&self.model, "document", bytes, purpose).await.map(|r| {
+            let pages = r.pages.len().max(1) as u32;
+            (
+                r,
+                UsageMetrics {
+                    pages,
+                    requests: 1,
+                    ..Default::default()
+                },
+            )
+        });
+        let (value, actual_microusd) =
+            settle_or_release(&self.ledger, &self.model, request, user, self.max_cost, res).await?;
+        Ok(ToolOutput {
+            value,
+            actual_microusd,
+        })
+    }
+    pub async fn run_tts(
+        &self,
+        session: (&Registration, &str),
+        request: Uuid,
+        text: &str,
+        voice_name: Option<&str>,
+        language_code: Option<&str>,
+        format: chat_providers::deepseek_tools::AudioFormat,
+        filter_markdown: bool,
+    ) -> Result<ToolOutput<(String, Vec<u8>)>, GatewayError> {
+        let chars = chat_providers::deepseek_tts_character_estimate(text);
+        if self.capability != Capability::Tts || text.trim().is_empty() || chars > 10_000 {
+            return Err(GatewayError::Invalid);
+        }
+        let user = reserve_session_tool(&self.ledger, session, request, self.max_cost).await?;
+        let res: Result<((String, Vec<u8>), UsageMetrics), ProviderError> =
+            if self.model.protocol == "gemini_tts" {
+                match GeminiClient::new(self.key.to_string()) {
+                    Err(e) => Err(e),
+                    Ok(client) => {
+                        let req = chat_providers::gemini::TtsRequest {
+                            text: text.to_owned(),
+                            voice_name: voice_name.map(str::to_owned),
+                            language_code: language_code.map(str::to_owned),
+                            style_prompt: None,
+                        };
+                        client.synthesize(&self.model, &req).await.map(|speech| {
+                            let m = UsageMetrics {
+                                chars,
+                                requests: 1,
+                                ..Default::default()
+                            };
+                            ((speech.mime_type, speech.bytes.to_vec()), m)
+                        })
+                    }
+                }
+            } else {
+                let voice = match voice_name {
+                    Some("tide") => chat_providers::deepseek_tools::Voice::Tide,
+                    _ => chat_providers::deepseek_tools::Voice::Stella,
+                };
+                match chat_providers::deepseek_tools::DeepSeekTools::new(
+                    "https://api.deepseek.com/",
+                    self.key.to_string(),
+                ) {
+                    Err(e) => Err(e),
+                    Ok(client) => client
+                        .synthesize(&self.model, text, voice, format, filter_markdown)
+                        .await
+                        .map(|s| {
+                            (
+                                ("audio/wav".to_owned(), s.bytes),
+                                UsageMetrics {
+                                    chars,
+                                    requests: 1,
+                                    ..Default::default()
+                                },
+                            )
+                        }),
+                }
+            };
+        let (value, actual_microusd) =
+            settle_or_release(&self.ledger, &self.model, request, user, self.max_cost, res).await?;
+        Ok(ToolOutput {
+            value,
+            actual_microusd,
+        })
     }
     pub async fn run_image_gen(
         &self,
         session: (&Registration, &str),
         request: Uuid,
         options: chat_providers::openai_images::CreateRequest,
-    ) -> Result<chat_providers::openai_images::Generated, GatewayError> {
-        if self.capability != Capability::ImageGeneration {
+    ) -> Result<ToolOutput<chat_providers::openai_images::Generated>, GatewayError> {
+        if self.capability != Capability::ImageGeneration
+            || options.prompt.trim().is_empty()
+            || !(1..=4).contains(&options.n)
+        {
             return Err(GatewayError::Invalid);
         }
-        let client = chat_providers::openai_images::ImageClient::new(self.key.to_string())
-            .map_err(|_| GatewayError::Invalid)?
-            .with_client_request_id(request);
-        self.reserve(session, request).await?;
-        client
-            .generate(&self.model, &options)
-            .await
-            .map_err(|_| GatewayError::Budget(DispatchError::UnknownOutcome))
+        let user = reserve_session_tool(&self.ledger, session, request, self.max_cost).await?;
+        let res: Result<(chat_providers::openai_images::Generated, UsageMetrics), ProviderError> =
+            match self.model.protocol.as_str() {
+                "gemini_images" => match GeminiClient::new(self.key.to_string()) {
+                    Err(e) => Err(e),
+                    Ok(client) => {
+                        let req = chat_providers::gemini::ImageRequest {
+                            prompt: options.prompt,
+                            input_images: Vec::new(),
+                            aspect_ratio: None,
+                            image_size: options.size,
+                        };
+                        client.generate_image(&self.model, &req).await.map(|g| {
+                            let count = g.images.len().max(1) as u32;
+                            (
+                                g,
+                                UsageMetrics {
+                                    images: count,
+                                    requests: 1,
+                                    ..Default::default()
+                                },
+                            )
+                        })
+                    }
+                },
+                "agnes_images" => match AgnesClient::new(self.key.to_string()) {
+                    Err(e) => Err(e),
+                    Ok(client) => {
+                        let req = chat_providers::agnes::ImageRequest {
+                            prompt: options.prompt,
+                            resolution: options.size,
+                            ratio: None,
+                            n: options.n,
+                        };
+                        client.generate_image(&self.model, &req).await.map(|g| {
+                            let count = g.images.len().max(1) as u32;
+                            (
+                                g,
+                                UsageMetrics {
+                                    images: count,
+                                    requests: 1,
+                                    ..Default::default()
+                                },
+                            )
+                        })
+                    }
+                },
+                _ => {
+                    if options.body(&self.model).is_err() {
+                        let _ = self.ledger.release_on_failure(request, user).await;
+                        return Err(GatewayError::Invalid);
+                    }
+                    match chat_providers::openai_images::ImageClient::new(self.key.to_string()) {
+                        Err(e) => Err(e),
+                        Ok(client) => client
+                            .with_client_request_id(request)
+                            .generate(&self.model, &options)
+                            .await
+                            .map(|g| {
+                                let count = g.images.len().max(1) as u32;
+                                (
+                                    g,
+                                    UsageMetrics {
+                                        images: count,
+                                        requests: 1,
+                                        ..Default::default()
+                                    },
+                                )
+                            }),
+                    }
+                }
+            };
+        let (value, actual_microusd) =
+            settle_or_release(&self.ledger, &self.model, request, user, self.max_cost, res).await?;
+        Ok(ToolOutput {
+            value,
+            actual_microusd,
+        })
+    }
+}
+
+/// Configured Live/Translation/Realtime gateway for minting bounded ephemeral sessions.
+#[derive(Clone)]
+pub struct LiveGateway {
+    ledger: Ledger,
+    capability: Capability,
+    model: Model,
+    key: Arc<zeroize::Zeroizing<String>>,
+    max_cost: i64,
+    quote_id: Uuid,
+}
+
+pub struct LiveEphemeralSession {
+    pub endpoint: String,
+    pub model_id: String,
+    pub protocol: String,
+    pub ephemeral_secret: Option<String>,
+    pub expires_at: Option<i64>,
+    pub setup: Option<Value>,
+    pub actual_microusd: i64,
+}
+
+impl LiveGateway {
+    fn fixed(
+        ledger: Ledger,
+        capability: Capability,
+        model: Model,
+        key: String,
+        max_cost: i64,
+    ) -> Result<Self, &'static str> {
+        if max_cost <= 0 || key.trim().is_empty() || !chat_providers::supports(&model, capability) {
+            return Err("invalid live policy");
+        }
+        Ok(Self {
+            ledger,
+            capability,
+            model,
+            key: Arc::new(zeroize::Zeroizing::new(key)),
+            max_cost,
+            quote_id: Uuid::new_v4(),
+        })
+    }
+    pub fn capability(&self) -> Capability {
+        self.capability
+    }
+    pub fn model_name(&self) -> &str {
+        &self.model.name
+    }
+    pub fn model_id(&self) -> &str {
+        &self.model.model_id
+    }
+    pub fn protocol(&self) -> &str {
+        &self.model.protocol
+    }
+    pub fn quote_id(&self) -> Uuid {
+        self.quote_id
+    }
+    pub fn max_cost(&self) -> i64 {
+        self.max_cost
+    }
+    pub async fn create_ephemeral(
+        &self,
+        session: (&Registration, &str),
+        request: Uuid,
+        target_language: Option<&str>,
+        instructions: Option<&str>,
+        voice: Option<&str>,
+    ) -> Result<LiveEphemeralSession, GatewayError> {
+        let user = reserve_session_tool(&self.ledger, session, request, self.max_cost).await?;
+        let upstream: Result<(LiveEphemeralSession, UsageMetrics), ProviderError> = async {
+            match self.model.protocol.as_str() {
+                "openai_realtime" => {
+                    let cfg = chat_providers::openai_realtime::AudioSessionConfig {
+                        instructions: instructions.unwrap_or("Be concise.").into(),
+                        voice: voice.unwrap_or("alloy").into(),
+                        max_output_tokens: 1024,
+                        output_modalities: vec!["audio".into(), "text".into()],
+                        turn_detection: chat_providers::openai_realtime::TurnDetection::server_vad(),
+                    };
+                    let endpoint = chat_providers::openai_realtime::ws_endpoint(&self.model)?;
+                    let secret = chat_providers::openai_realtime::create_realtime_client_secret(
+                        &self.model,
+                        self.key.to_string(),
+                        &cfg,
+                    )
+                    .await?;
+                    Ok((
+                        LiveEphemeralSession {
+                            endpoint: endpoint.to_string(),
+                            model_id: self.model.model_id.clone(),
+                            protocol: self.model.protocol.clone(),
+                            ephemeral_secret: Some(secret.value),
+                            expires_at: secret.expires_at,
+                            setup: cfg.update_event().ok(),
+                            actual_microusd: 0,
+                        },
+                        UsageMetrics {
+                            requests: 1,
+                            ..Default::default()
+                        },
+                    ))
+                }
+                "openai_realtime_translation" => {
+                    let mut sess = chat_providers::openai_realtime::TranslationSession::new(
+                        target_language.unwrap_or("en"),
+                    );
+                    sess.voice = voice.map(str::to_owned);
+                    sess.instructions = instructions.map(str::to_owned);
+                    let endpoint = chat_providers::openai_realtime::ws_endpoint(&self.model)?;
+                    let secret = chat_providers::openai_realtime::create_translation_client_secret(
+                        &self.model,
+                        self.key.to_string(),
+                        &sess,
+                    )
+                    .await?;
+                    Ok((
+                        LiveEphemeralSession {
+                            endpoint: endpoint.to_string(),
+                            model_id: self.model.model_id.clone(),
+                            protocol: self.model.protocol.clone(),
+                            ephemeral_secret: Some(secret.value),
+                            expires_at: secret.expires_at,
+                            setup: Some(sess.client_secret_request(&self.model)?),
+                            actual_microusd: 0,
+                        },
+                        UsageMetrics {
+                            requests: 1,
+                            ..Default::default()
+                        },
+                    ))
+                }
+                "openai_realtime_transcription" => {
+                    let cfg = chat_providers::openai_realtime::TranscriptionSessionConfig {
+                        model_id: self.model.model_id.clone(),
+                        language: target_language.map(str::to_owned),
+                        languages: target_language.into_iter().map(str::to_owned).collect(),
+                        prompt: instructions.map(str::to_owned),
+                        keywords: Vec::new(),
+                        delay: None,
+                        turn_detection: chat_providers::openai_realtime::TurnDetection::None,
+                    };
+                    let endpoint = chat_providers::openai_realtime::ws_endpoint(&self.model)?;
+                    let secret = chat_providers::openai_realtime::create_transcription_client_secret(
+                        &self.model,
+                        self.key.to_string(),
+                        &cfg,
+                    )
+                    .await?;
+                    Ok((
+                        LiveEphemeralSession {
+                            endpoint: endpoint.to_string(),
+                            model_id: self.model.model_id.clone(),
+                            protocol: self.model.protocol.clone(),
+                            ephemeral_secret: Some(secret.value),
+                            expires_at: secret.expires_at,
+                            setup: cfg.update_event().ok(),
+                            actual_microusd: 0,
+                        },
+                        UsageMetrics {
+                            requests: 1,
+                            ..Default::default()
+                        },
+                    ))
+                }
+                "openai_live" => {
+                    let endpoint = chat_providers::openai_live::http_endpoint(&self.model)?;
+                    Ok((
+                        LiveEphemeralSession {
+                            endpoint: endpoint.to_string(),
+                            model_id: self.model.model_id.clone(),
+                            protocol: self.model.protocol.clone(),
+                            ephemeral_secret: None,
+                            expires_at: None,
+                            setup: Some(json!({
+                                "model": self.model.model_id,
+                                "instructions": instructions.unwrap_or(""),
+                            })),
+                            actual_microusd: 0,
+                        },
+                        UsageMetrics {
+                            requests: 1,
+                            ..Default::default()
+                        },
+                    ))
+                }
+                "gemini_live" | "gemini_live_translate" => {
+                    let mut setup = if self.model.protocol == "gemini_live_translate" {
+                        chat_providers::gemini_live::BidiGenerateContentSetup::translation(
+                            target_language.unwrap_or("en"),
+                            false,
+                        )
+                    } else {
+                        chat_providers::gemini_live::BidiGenerateContentSetup::default()
+                    };
+                    setup.system_instruction = instructions.map(str::to_owned);
+                    if let Some(v) = voice {
+                        setup.voice_name = Some(v.to_owned());
+                    }
+                    let endpoint = chat_providers::gemini_live::ws_endpoint(&self.model)?;
+                    let event = setup.setup_event(&self.model)?;
+                    Ok((
+                        LiveEphemeralSession {
+                            endpoint: endpoint.to_string(),
+                            model_id: self.model.model_id.clone(),
+                            protocol: self.model.protocol.clone(),
+                            ephemeral_secret: None,
+                            expires_at: None,
+                            setup: Some(event),
+                            actual_microusd: 0,
+                        },
+                        UsageMetrics {
+                            requests: 1,
+                            ..Default::default()
+                        },
+                    ))
+                }
+                _ => Err(ProviderError::UnsupportedProtocol),
+            }
+        }
+        .await;
+        let (mut res, cost) =
+            settle_or_release(&self.ledger, &self.model, request, user, self.max_cost, upstream)
+                .await?;
+        res.actual_microusd = cost;
+        Ok(res)
     }
 }
 
@@ -623,7 +1209,14 @@ pub trait Provider: Send + Sync {
 struct FixedProvider {
     client: ResponsesClient,
 }
-/// Validated image bytes belonging to the selected conversation branch only.
+struct GeminiProvider {
+    client: GeminiClient,
+}
+struct AgnesProvider {
+    client: AgnesClient,
+}
+
+/// Validated image, audio, and document bytes belonging to the selected conversation branch only.
 #[derive(Default)]
 pub struct ImageSet(std::collections::BTreeMap<Uuid, (String, zeroize::Zeroizing<Vec<u8>>)>);
 impl ImageSet {
@@ -636,9 +1229,9 @@ impl ImageSet {
             .branch_snapshot(leaf)
             .map_err(|_| GatewayError::Invalid)?
             .without_skills();
-        let mut images = std::collections::BTreeMap::new();
+        let mut attachments = std::collections::BTreeMap::new();
         for (id, mime, _) in branch.attachments() {
-            if images.contains_key(&id) {
+            if attachments.contains_key(&id) {
                 continue;
             }
             let data = bytes.remove(&id).ok_or(GatewayError::Invalid)?;
@@ -649,14 +1242,31 @@ impl ImageSet {
                 "image/webp" => {
                     data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP"
                 }
+                "application/pdf" => data.starts_with(b"%PDF-"),
+                "text/plain" | "text/markdown" | "text/csv" => {
+                    !data.is_empty() && std::str::from_utf8(&data).is_ok()
+                }
+                "audio/wav" | "audio/x-wav" => {
+                    data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WAVE"
+                }
+                "audio/ogg" => data.starts_with(b"OggS"),
+                "audio/mpeg" | "audio/mp3" => {
+                    data.starts_with(b"ID3")
+                        || (data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0)
+                }
+                "audio/flac" => data.starts_with(b"fLaC"),
+                "audio/webm" => data.starts_with(b"\x1A\x45\xDF\xA3"),
+                "audio/aac" => {
+                    data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xF0) == 0xF0
+                }
                 _ => false,
             };
-            if !valid || images.len() >= 64 {
+            if !valid || attachments.len() >= 64 {
                 return Err(GatewayError::Invalid);
             }
-            images.insert(id, (mime.to_owned(), data));
+            attachments.insert(id, (mime.to_owned(), data));
         }
-        Ok((branch, Self(images)))
+        Ok((branch, Self(attachments)))
     }
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -750,6 +1360,157 @@ impl Provider for FixedProvider {
         })
     }
 }
+impl Provider for GeminiProvider {
+    fn generate<'a>(
+        &'a self,
+        model: &'a Model,
+        conversation: &'a Conversation,
+        leaf: Uuid,
+        output_limit: u32,
+        instructions: Option<&'a str>,
+    ) -> ProviderFuture<'a> {
+        Box::pin(async move {
+            self.client
+                .generate(
+                    model,
+                    conversation,
+                    leaf,
+                    &NoImages,
+                    instructions,
+                    output_limit,
+                )
+                .await
+        })
+    }
+    fn generate_with_images<'a>(
+        &'a self,
+        model: &'a Model,
+        conversation: &'a Conversation,
+        leaf: Uuid,
+        output_limit: u32,
+        instructions: Option<&'a str>,
+        images: &'a ImageSet,
+    ) -> ProviderFuture<'a> {
+        Box::pin(async move {
+            self.client
+                .generate(
+                    model,
+                    conversation,
+                    leaf,
+                    images,
+                    instructions,
+                    output_limit,
+                )
+                .await
+        })
+    }
+    fn generate_stream<'a>(
+        &'a self,
+        model: &'a Model,
+        conversation: &'a Conversation,
+        leaf: Uuid,
+        output_limit: u32,
+        instructions: Option<&'a str>,
+        on_delta: &'a mut (dyn FnMut(DeltaKind, &str) + Send),
+    ) -> ProviderFuture<'a> {
+        Box::pin(async move {
+            self.client
+                .generate_stream_with_memory(
+                    model,
+                    conversation,
+                    leaf,
+                    &NoImages,
+                    GenerationOptions {
+                        instructions,
+                        max_output_tokens: output_limit,
+                    },
+                    None,
+                    on_delta,
+                )
+                .await
+        })
+    }
+}
+impl Provider for AgnesProvider {
+    fn generate<'a>(
+        &'a self,
+        model: &'a Model,
+        conversation: &'a Conversation,
+        leaf: Uuid,
+        output_limit: u32,
+        instructions: Option<&'a str>,
+    ) -> ProviderFuture<'a> {
+        Box::pin(async move {
+            self.client
+                .generate_with_memory(
+                    model,
+                    conversation,
+                    leaf,
+                    instructions,
+                    output_limit,
+                    None,
+                )
+                .await
+        })
+    }
+    fn generate_with_images<'a>(
+        &'a self,
+        model: &'a Model,
+        conversation: &'a Conversation,
+        leaf: Uuid,
+        output_limit: u32,
+        instructions: Option<&'a str>,
+        images: &'a ImageSet,
+    ) -> ProviderFuture<'a> {
+        Box::pin(async move {
+            self.client
+                .generate_with_images_and_memory(
+                    model,
+                    conversation,
+                    leaf,
+                    images,
+                    instructions,
+                    output_limit,
+                    None,
+                )
+                .await
+        })
+    }
+    fn generate_stream<'a>(
+        &'a self,
+        model: &'a Model,
+        conversation: &'a Conversation,
+        leaf: Uuid,
+        output_limit: u32,
+        instructions: Option<&'a str>,
+        on_delta: &'a mut (dyn FnMut(DeltaKind, &str) + Send),
+    ) -> ProviderFuture<'a> {
+        Box::pin(async move {
+            self.client
+                .generate_stream_with_memory(
+                    model,
+                    conversation,
+                    leaf,
+                    &NoImages,
+                    GenerationOptions {
+                        instructions,
+                        max_output_tokens: output_limit,
+                    },
+                    None,
+                    on_delta,
+                )
+                .await
+        })
+    }
+}
+
+pub struct GatewayResponse {
+    pub text: String,
+    pub refusal: Option<String>,
+    pub incomplete: bool,
+    pub actual_microusd: i64,
+}
+
 #[derive(Clone)]
 pub struct Gateway {
     ledger: Ledger,
@@ -760,8 +1521,6 @@ pub struct Gateway {
     quote_id: Uuid,
 }
 impl Gateway {
-    /// The local operator must verify the upper bound against provider billing,
-    /// including all possible charges. This prototype does not verify it.
     pub fn fixed(
         ledger: Ledger,
         model: Model,
@@ -769,20 +1528,25 @@ impl Gateway {
         max_cost: i64,
         output_limit: u32,
     ) -> Result<Self, &'static str> {
-        let protocol = Protocol::from_model(&model).map_err(|_| "unsupported model")?;
-        let endpoint = match protocol {
-            Protocol::OpenAiResponses => "https://api.openai.com/v1/responses",
-            Protocol::DeepSeekResponses => "https://api.deepseek.com/responses",
+        let provider: Arc<dyn Provider> = match model.protocol.as_str() {
+            "openai_responses" | "deepseek_responses" => {
+                let client = ResponsesClient::for_model(&model, key)
+                    .map_err(|_| "invalid provider configuration")?;
+                Arc::new(FixedProvider { client })
+            }
+            "gemini_interactions" => {
+                let client =
+                    GeminiClient::new(key).map_err(|_| "invalid provider configuration")?;
+                Arc::new(GeminiProvider { client })
+            }
+            "agnes_chat_completions" => {
+                let client =
+                    AgnesClient::new(key).map_err(|_| "invalid provider configuration")?;
+                Arc::new(AgnesProvider { client })
+            }
+            _ => return Err("unsupported model"),
         };
-        let client = ResponsesClient::new(endpoint, key, protocol)
-            .map_err(|_| "invalid provider configuration")?;
-        Self::new(
-            ledger,
-            model,
-            Arc::new(FixedProvider { client }),
-            max_cost,
-            output_limit,
-        )
+        Self::new(ledger, model, provider, max_cost, output_limit)
     }
     pub fn new(
         ledger: Ledger,
@@ -792,7 +1556,7 @@ impl Gateway {
         output_limit: u32,
     ) -> Result<Self, &'static str> {
         if max_cost <= 0
-            || !(1..=4096).contains(&output_limit)
+            || !(1..=16_384).contains(&output_limit)
             || !chat_providers::supports(&model, Capability::Chat)
         {
             return Err("invalid gateway policy");
@@ -818,6 +1582,18 @@ impl Gateway {
     pub fn accepts_images(&self) -> bool {
         self.model.input.contains(&Modality::Image)
     }
+    pub fn accepts_modalities(&self) -> Vec<&'static str> {
+        self.model
+            .input
+            .iter()
+            .map(|m| match m {
+                Modality::Text => "text",
+                Modality::Image => "image",
+                Modality::Audio => "audio",
+                Modality::Document => "document",
+            })
+            .collect()
+    }
     pub fn max_cost(&self) -> i64 {
         self.max_cost
     }
@@ -829,11 +1605,12 @@ impl Gateway {
         leaf: Uuid,
         language: AnswerLanguage,
         skill: Option<&str>,
-    ) -> Result<Response, GatewayError> {
-        let instructions = self
+    ) -> Result<GatewayResponse, GatewayError> {
+        let (user, instructions) = self
             .prepare(session, request_id, tree, leaf, language, skill)
             .await?;
-        self.provider
+        let upstream = self
+            .provider
             .generate(
                 &self.model,
                 tree,
@@ -842,10 +1619,72 @@ impl Gateway {
                 instructions.as_deref(),
             )
             .await
-            .map_err(|_| GatewayError::Budget(DispatchError::UnknownOutcome))
+            .map(|r| {
+                let metrics = metrics_from_usage(r.usage.as_ref());
+                (r, metrics)
+            });
+        let (resp, actual_microusd) =
+            settle_or_release(&self.ledger, &self.model, request_id, user, self.max_cost, upstream)
+                .await?;
+        Ok(GatewayResponse {
+            text: resp.text,
+            refusal: resp.refusal,
+            incomplete: resp.incomplete,
+            actual_microusd,
+        })
     }
 
-    /// One image-capable response using the same account and budget reservation.
+    /// Server-side internal call used by background & manual Dreaming summarization.
+    pub async fn run_internal_dream(
+        &self,
+        user: Uuid,
+        request_id: Uuid,
+        prompt: &str,
+    ) -> Result<(String, i64), GatewayError> {
+        if prompt.trim().is_empty() || prompt.len() > 256 * 1024 {
+            return Err(GatewayError::Invalid);
+        }
+        let mut tree = Conversation::new("Dreaming Summary");
+        let leaf = tree
+            .append(
+                None,
+                Role::User,
+                vec![Content::Text {
+                    text: prompt.to_owned(),
+                }],
+                MemoryPolicy {
+                    read: false,
+                    write: false,
+                },
+            )
+            .map_err(|_| GatewayError::Invalid)?;
+        ensure_default_user_account(&self.ledger, user).await?;
+        let mut tx = self
+            .ledger
+            .begin_transaction()
+            .await
+            .map_err(|e| GatewayError::Budget(DispatchError::Reservation(e)))?;
+        Ledger::reserve_and_mark_prompt(&mut tx, request_id, user, self.max_cost, tree.id, leaf)
+            .await
+            .map_err(|e| GatewayError::Budget(DispatchError::Reservation(e)))?;
+        tx.commit().await.map_err(|_| {
+            GatewayError::Budget(DispatchError::DispatchMark(chat_budget::Error::Database))
+        })?;
+        let upstream = self
+            .provider
+            .generate(&self.model, &tree, leaf, self.output_limit, None)
+            .await
+            .map(|r| {
+                let metrics = metrics_from_usage(r.usage.as_ref());
+                (r, metrics)
+            });
+        let (resp, actual_microusd) =
+            settle_or_release(&self.ledger, &self.model, request_id, user, self.max_cost, upstream)
+                .await?;
+        Ok((resp.text, actual_microusd))
+    }
+
+    /// Multimodal response using the same account and auto-settling budget reservation.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_with_images(
         &self,
@@ -856,11 +1695,12 @@ impl Gateway {
         language: AnswerLanguage,
         skill: Option<&str>,
         images: &ImageSet,
-    ) -> Result<Response, GatewayError> {
-        let instructions = self
+    ) -> Result<GatewayResponse, GatewayError> {
+        let (user, instructions) = self
             .prepare_images(session, request_id, tree, leaf, language, skill, images)
             .await?;
-        self.provider
+        let upstream = self
+            .provider
             .generate_with_images(
                 &self.model,
                 tree,
@@ -870,9 +1710,23 @@ impl Gateway {
                 images,
             )
             .await
-            .map_err(|_| GatewayError::Budget(DispatchError::UnknownOutcome))
+            .map(|r| {
+                let metrics = metrics_from_usage(r.usage.as_ref());
+                (r, metrics)
+            });
+        let (resp, actual_microusd) =
+            settle_or_release(&self.ledger, &self.model, request_id, user, self.max_cost, upstream)
+                .await?;
+        Ok(GatewayResponse {
+            text: resp.text,
+            refusal: resp.refusal,
+            incomplete: resp.incomplete,
+            actual_microusd,
+        })
     }
-    /// Reserve before starting the provider; all outcomes remain pending manual settlement.
+
+    /// Reserve before starting the provider; completed streams auto-settle while
+    /// interrupted or dropped streams keep the reservation pending.
     pub async fn start_stream(
         &self,
         session: (&Registration, &str),
@@ -882,7 +1736,7 @@ impl Gateway {
         language: AnswerLanguage,
         skill: Option<&str>,
     ) -> Result<tokio::sync::mpsc::Receiver<Value>, GatewayError> {
-        let instructions = self
+        let (user, instructions) = self
             .prepare(session, request_id, &tree, leaf, language, skill)
             .await?;
         let gateway = self.clone();
@@ -915,10 +1769,45 @@ impl Gateway {
             drop(callback);
             let event = match result {
                 Some(Ok(response)) if !overflow.load(Ordering::SeqCst) => {
-                    json!({"type":"completed","request_id":request_id,"text":response.text,"refusal":response.refusal,"incomplete":response.incomplete,"settlement":"manual","reserved_microusd":gateway.max_cost})
+                    let metrics = metrics_from_usage(response.usage.as_ref());
+                    let actual_microusd = gateway
+                        .model
+                        .pricing
+                        .estimate_microusd(metrics)
+                        .max(0);
+                    let _ = gateway
+                        .ledger
+                        .settle_auto(request_id, user, actual_microusd)
+                        .await;
+                    json!({
+                        "type": "completed",
+                        "request_id": request_id,
+                        "text": response.text,
+                        "refusal": response.refusal,
+                        "incomplete": response.incomplete,
+                        "settlement": "auto",
+                        "actual_microusd": actual_microusd,
+                        "reserved_microusd": gateway.max_cost
+                    })
+                }
+                Some(Err(err)) if is_deterministic_pre_dispatch_error(&err) => {
+                    let _ = gateway.ledger.release_on_failure(request_id, user).await;
+                    json!({
+                        "type": "error",
+                        "request_id": request_id,
+                        "error": "outcome_unknown",
+                        "settlement": "auto",
+                        "reserved_microusd": gateway.max_cost
+                    })
                 }
                 _ => {
-                    json!({"type":"error","request_id":request_id,"error":"outcome_unknown","settlement":"manual","reserved_microusd":gateway.max_cost})
+                    json!({
+                        "type": "error",
+                        "request_id": request_id,
+                        "error": "outcome_unknown",
+                        "settlement": "auto",
+                        "reserved_microusd": gateway.max_cost
+                    })
                 }
             };
             let _ = sender.send(event).await;
@@ -934,7 +1823,7 @@ impl Gateway {
         leaf: Uuid,
         language: AnswerLanguage,
         skill: Option<&str>,
-    ) -> Result<Option<String>, GatewayError> {
+    ) -> Result<(Uuid, Option<String>), GatewayError> {
         self.prepare_images(
             session,
             request_id,
@@ -956,7 +1845,7 @@ impl Gateway {
         language: AnswerLanguage,
         skill: Option<&str>,
         images: &ImageSet,
-    ) -> Result<Option<String>, GatewayError> {
+    ) -> Result<(Uuid, Option<String>), GatewayError> {
         let instructions = chat_core::skills::compose_instructions(language, skill)
             .map_err(|_| GatewayError::Invalid)?;
         let branch = tree.branch(leaf).map_err(|_| GatewayError::Invalid)?;
@@ -972,7 +1861,9 @@ impl Gateway {
                 match part {
                     Content::Text { text } => bytes = bytes.saturating_add(text.len()),
                     Content::Attachment { id, media_type, .. } => {
-                        if !self.model.input.contains(&Modality::Image)
+                        let modality = chat_core::conversation::media_modality(media_type);
+                        let allowed = modality.is_some_and(|m| self.model.input.contains(&m));
+                        if !allowed
                             || images.0.get(id).is_none_or(|(mime, _)| mime != media_type)
                         {
                             return Err(GatewayError::Invalid);
@@ -986,23 +1877,10 @@ impl Gateway {
         {
             return Err(GatewayError::Invalid);
         }
-        let mut tx = self
-            .ledger
-            .begin_transaction()
-            .await
-            .map_err(|error| GatewayError::Budget(DispatchError::Reservation(error)))?;
-        let (_, user) = session
-            .0
-            .lock_session(&mut tx, session.1)
-            .await
-            .map_err(GatewayError::Auth)?;
-        Ledger::reserve_and_mark_prompt(&mut tx, request_id, user, self.max_cost, tree.id, leaf)
-            .await
-            .map_err(|error| GatewayError::Budget(DispatchError::Reservation(error)))?;
-        tx.commit().await.map_err(|_| {
-            GatewayError::Budget(DispatchError::DispatchMark(chat_budget::Error::Database))
-        })?;
-        Ok(instructions)
+        let user =
+            reserve_session_prompt(&self.ledger, session, request_id, self.max_cost, tree.id, leaf)
+                .await?;
+        Ok((user, instructions))
     }
 }
 #[derive(Debug)]
@@ -1129,7 +2007,14 @@ mod policy_tests {
         .unwrap();
         assert!(with_search_gateways.get("search").is_none());
         assert!(with_search_gateways.tool("search").is_some());
-        let invalid = source.replace("[usages.memory_summary]", "[usages.live_conversation]");
+        let with_live = source.replace("[usages.memory_summary]", "[usages.live_conversation]");
+        let with_live_gateways = from_policy_toml(&with_live, &catalog, ledger.clone(), |_| {
+            Some(zeroize::Zeroizing::new("key".into()))
+        })
+        .unwrap();
+        assert!(with_live_gateways.get("live_conversation").is_none());
+        assert!(with_live_gateways.live("live_conversation").is_some());
+        let invalid = source.replace("[usages.memory_summary]", "[usages.nonexistent_usage]");
         assert!(
             from_policy_toml(&invalid, &catalog, ledger.clone(), |_| Some(
                 zeroize::Zeroizing::new("key".into())

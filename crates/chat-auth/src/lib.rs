@@ -498,6 +498,36 @@ impl Registration {
         tx.commit().await.map_err(|_| Error::Database)?;
         Ok(secret)
     }
+    /// Construct step-up TOTP verification for PIV enrollment/revocation without exposing the key.
+    pub fn piv_totp_verification<'a>(&'a self, code: &'a str) -> piv::PivVerification<'a> {
+        piv::PivVerification::Totp {
+            code,
+            encryption_key: &self.encryption_key,
+        }
+    }
+
+    /// Construct combined step-up TOTP + live mTLS PIV proof verification without exposing the key.
+    pub fn piv_totp_and_mtls_verification<'a>(
+        &'a self,
+        code: &'a str,
+        peer_cert_der: &'a [u8],
+    ) -> piv::PivVerification<'a> {
+        piv::PivVerification::TotpAndLiveMtls {
+            code,
+            encryption_key: &self.encryption_key,
+            peer_cert_der,
+        }
+    }
+
+    /// Verify a fresh TOTP code for an already-active user session (e.g. after active-user TOTP enrollment).
+    pub async fn verify_active_totp(&self, session: &str, code: &str) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
+        let (_, user) = self.lock_session_exclusive(&mut tx, session).await?;
+        let res = verify_fresh_totp_with_key(&mut tx, &self.encryption_key, user, code).await;
+        tx.commit().await.map_err(|_| Error::Database)?;
+        res
+    }
+
     pub async fn confirm_totp(
         &self,
         user: Uuid,

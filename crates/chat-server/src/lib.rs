@@ -1,4 +1,5 @@
 //! Loopback-only development API. Not a production TLS/HTTP3 server.
+pub mod dreaming;
 pub mod gateway;
 pub mod h3_loopback;
 pub mod https;
@@ -10,7 +11,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use chat_auth::{Error as AuthError, Registration, passkey_registry::PasskeyRegistry};
 use chat_budget::Ledger;
@@ -41,6 +42,7 @@ pub struct AppState {
     store: Option<Store>,
     ledger: Option<Ledger>,
     gateway: Option<gateway::GatewayRegistry>,
+    catalog: Option<Arc<chat_core::Catalog>>,
     passkeys: Option<PasskeyRegistry>,
     limiter: Arc<Mutex<HashMap<IpAddr, RateWindow>>>,
 }
@@ -89,14 +91,14 @@ impl RateWindow {
             self.static_requests.pop_front();
         }
         if class == RequestClass::Static {
-            if self.static_requests.len() >= 120 {
+            if self.static_requests.len() >= 240 {
                 return false;
             }
             self.static_requests.push_back(now);
             self.last_activity = now;
             return true;
         }
-        if self.requests.len() >= 30
+        if self.requests.len() >= 120
             || (class == RequestClass::Authentication && self.authentication_requests.len() >= 12)
             || (class == RequestClass::CredentialManagement && self.credential_requests.len() >= 12)
         {
@@ -123,9 +125,14 @@ impl AppState {
             store: None,
             ledger: None,
             gateway: None,
+            catalog: None,
             passkeys: None,
             limiter: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+    pub fn with_catalog(mut self, catalog: chat_core::Catalog) -> Self {
+        self.catalog = Some(Arc::new(catalog));
+        self
     }
     /// Strict direct-HTTPS boundary for the fixed service origin. The actual
     /// transport must attach the private SecureTransport marker; plaintext or
@@ -234,6 +241,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/tools/image-gen", post(tool_image_gen))
         .route("/api/tools/ocr", post(tool_ocr))
         .layer(DefaultBodyLimit::max(MAX_IMPORT_BYTES + 65_536));
+    let piv_routes = Router::new()
+        .route("/api/piv", get(list_piv).post(enroll_piv))
+        .route("/api/piv/{id}", delete(revoke_piv))
+        .layer(DefaultBodyLimit::max(32 * 1024));
+    let live_routes = Router::new()
+        .route("/api/live/models", get(live_models))
+        .route("/api/live/ephemeral", post(live_ephemeral))
+        .layer(DefaultBodyLimit::max(64 * 1024));
     let data_routes = Router::new()
         .route(
             "/api/conversations/{id}",
@@ -245,8 +260,17 @@ pub fn router(state: AppState) -> Router {
             "/api/conversations/{id}/bundle",
             get(get_conversation_bundle).put(save_conversation_bundle),
         )
-        .route("/api/memory", get(get_memory).put(save_memory))
-        .route("/api/skills", get(get_skills).put(save_skills))
+        .route(
+            "/api/memory",
+            get(get_memory).put(save_memory).delete(delete_memory),
+        )
+        .route("/api/memory/dream", post(trigger_dream))
+        .route("/api/memory/dream/status", get(dream_status))
+        .route("/api/memory/dream/config", put(update_dream_config))
+        .route(
+            "/api/skills",
+            get(get_skills).put(save_skills).delete(delete_skills),
+        )
         .layer(DefaultBodyLimit::max(MAX_IMPORT_BYTES + 65_536));
     let static_dir = state.static_dir.clone();
     let app = Router::new()
@@ -254,11 +278,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/register", post(register))
         .route("/api/mfa/totp/start", post(start_totp))
         .route("/api/mfa/totp/confirm", post(confirm_totp))
+        .route("/api/mfa/totp/enroll", post(enroll_active_totp))
+        .route("/api/mfa/totp/enroll/confirm", post(confirm_active_totp))
         .route("/api/login/password", post(login_password))
         .route("/api/login/totp", post(login_totp))
         .route("/api/account", get(account))
         .route("/api/budget", get(budget))
         .route("/api/budget/pending", get(pending_budget))
+        .route("/api/catalog", get(gateway_catalog))
         .route("/api/model", get(gateway_model))
         .route("/api/models", get(gateway_models))
         .route("/api/audio/models", get(audio_models))
@@ -268,10 +295,9 @@ pub fn router(state: AppState) -> Router {
             get(pending_generation),
         )
         .route("/api/sessions", get(list_sessions))
+        .route("/api/sessions/rotate", post(rotate_session))
         .route("/api/security-events", get(security_events))
         .route("/api/sessions/{id}", delete(revoke_session))
-        .route("/api/piv", get(list_piv).post(enroll_piv))
-        .route("/api/piv/{id}", delete(revoke_piv))
         .route("/api/login/piv", post(login_piv))
         .route("/api/conversations", get(list_conversations))
         .route("/api/shares", post(create_share).get(list_shares))
@@ -280,6 +306,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/shares/{id}", delete(revoke_share))
         .layer(DefaultBodyLimit::max(DEFAULT_BODY_LIMIT))
         .merge(data_routes)
+        .merge(piv_routes)
+        .merge(live_routes)
         .merge(gateway_routes)
         .merge(image_gateway_routes)
         .merge(audio_gateway_routes)
@@ -296,7 +324,10 @@ pub fn router(state: AppState) -> Router {
 
 fn request_class(method: &axum::http::Method, path: &str) -> RequestClass {
     if (*method == axum::http::Method::POST || *method == axum::http::Method::DELETE)
-        && path.starts_with("/api/passkeys/")
+        && (path.starts_with("/api/passkeys/")
+            || path == "/api/piv"
+            || path.starts_with("/api/piv/")
+            || path.starts_with("/api/mfa/totp/enroll"))
     {
         return RequestClass::CredentialManagement;
     }
@@ -308,6 +339,7 @@ fn request_class(method: &axum::http::Method, path: &str) -> RequestClass {
                 | "/api/mfa/totp/confirm"
                 | "/api/login/password"
                 | "/api/login/totp"
+                | "/api/login/piv"
         ) || path.starts_with("/api/login/passkey/")
             || path.starts_with("/api/mfa/passkey/"))
     {
@@ -573,10 +605,54 @@ async fn login_totp(
     ))
 }
 
+async fn enroll_active_totp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    let token = bearer(&headers)?;
+    let secret = state
+        .auth
+        .enroll_totp_for_active_user(token)
+        .await
+        .map_err(|e| match e {
+            AuthError::EnrollmentUnavailable => StatusCode::CONFLICT,
+            other => failure(other),
+        })?;
+    Ok(Json(json!({
+        "secret_base32": BASE32_NOPAD.encode(secret.as_ref()),
+        "algorithm": "SHA512",
+        "digits": 8,
+        "period": 30
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmActiveTotp {
+    code: String,
+}
+
+async fn confirm_active_totp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ConfirmActiveTotp>,
+) -> Result<StatusCode, StatusCode> {
+    let token = bearer(&headers)?;
+    let code = Zeroizing::new(body.code);
+    state
+        .auth
+        .verify_active_totp(token, &code)
+        .await
+        .map_err(failure)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LoginPiv {
     device_label: String,
+    #[serde(default)]
+    username: Option<String>,
 }
 
 async fn login_piv(
@@ -584,6 +660,9 @@ async fn login_piv(
     extensions: axum::http::Extensions,
     Json(body): Json<LoginPiv>,
 ) -> Result<Json<Value>, StatusCode> {
+    if body.username.as_deref().is_some_and(|u| u.len() > 128) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let cert = extensions
         .get::<crate::https::VerifiedPeerCert>()
         .ok_or(StatusCode::UNAUTHORIZED)?;
@@ -601,30 +680,91 @@ async fn login_piv(
 #[serde(deny_unknown_fields)]
 struct EnrollPiv {
     label: String,
-    subject_cn: String,
-    cert_der_base64: String,
+    #[serde(default)]
+    subject_cn: Option<String>,
+    #[serde(default)]
+    cert_der_base64: Option<String>,
+    #[serde(default)]
+    totp_code: Option<String>,
 }
 
 async fn enroll_piv(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Json(body): Json<EnrollPiv>,
 ) -> Result<Json<Value>, StatusCode> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let token = bearer(&headers)?;
-    let (user_id, _) = state.auth.authenticate_session(&token).await.map_err(failure)?;
-    let cert_der = STANDARD
-        .decode(body.cert_der_base64.as_bytes())
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let id = chat_auth::piv::enroll_credential(
-        state.auth.pool(),
-        user_id,
-        &body.label,
-        &body.subject_cn,
-        &cert_der,
-    )
-    .await
-    .map_err(|e| match e {
+    let (_session_id, user_id) = state.auth.authenticate_session(&token).await.map_err(failure)?;
+    let peer_cert = extensions
+        .get::<crate::https::VerifiedPeerCert>()
+        .map(|c| c.0.as_slice());
+    let decoded_cert;
+    let cert_der = match (body.cert_der_base64.as_deref(), peer_cert) {
+        (Some(b64), _) => {
+            decoded_cert = STANDARD
+                .decode(b64.as_bytes())
+                .map_err(|_| StatusCode::BAD_REQUEST)?;
+            decoded_cert.as_slice()
+        }
+        (None, Some(peer)) => peer,
+        (None, None) => return Err(StatusCode::BAD_REQUEST),
+    };
+    let parsed_cn = chat_auth::piv::parse_certificate(cert_der)
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .subject_cn;
+    let subject_cn = body.subject_cn.as_deref().or(parsed_cn.as_deref());
+    let totp = body.totp_code.map(Zeroizing::new);
+    let result = match (totp.as_deref(), peer_cert) {
+        (Some(code), Some(peer)) => {
+            chat_auth::piv::enroll_credential_verified(
+                state.auth.pool(),
+                user_id,
+                &body.label,
+                subject_cn,
+                cert_der,
+                state.auth.piv_totp_and_mtls_verification(code.as_str(), peer),
+                None,
+            )
+            .await
+        }
+        (Some(code), None) => {
+            chat_auth::piv::enroll_credential_verified(
+                state.auth.pool(),
+                user_id,
+                &body.label,
+                subject_cn,
+                cert_der,
+                state.auth.piv_totp_verification(code.as_str()),
+                None,
+            )
+            .await
+        }
+        (None, Some(peer)) => {
+            chat_auth::piv::enroll_credential_verified(
+                state.auth.pool(),
+                user_id,
+                &body.label,
+                subject_cn,
+                cert_der,
+                chat_auth::piv::PivVerification::LiveMtls { peer_cert_der: peer },
+                None,
+            )
+            .await
+        }
+        (None, None) => {
+            chat_auth::piv::enroll_credential(
+                state.auth.pool(),
+                user_id,
+                &body.label,
+                subject_cn.ok_or(StatusCode::BAD_REQUEST)?,
+                cert_der,
+            )
+            .await
+        }
+    };
+    let id = result.map_err(|e| match e {
         chat_auth::piv::PivError::InvalidCertificate | chat_auth::piv::PivError::InvalidInput => {
             StatusCode::BAD_REQUEST
         }
@@ -640,7 +780,7 @@ async fn list_piv(
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     let token = bearer(&headers)?;
-    let (user_id, _) = state.auth.authenticate_session(&token).await.map_err(failure)?;
+    let (_session_id, user_id) = state.auth.authenticate_session(&token).await.map_err(failure)?;
     let items = chat_auth::piv::list_credentials(state.auth.pool(), user_id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -657,16 +797,30 @@ async fn list_piv(
 async fn revoke_piv(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     axum::extract::Path(id): axum::extract::Path<Uuid>,
 ) -> Result<StatusCode, StatusCode> {
     let token = bearer(&headers)?;
-    let (user_id, _) = state.auth.authenticate_session(&token).await.map_err(failure)?;
-    chat_auth::piv::revoke_credential(state.auth.pool(), user_id, id)
+    let (_session_id, user_id) = state.auth.authenticate_session(&token).await.map_err(failure)?;
+    let peer_cert = extensions
+        .get::<crate::https::VerifiedPeerCert>()
+        .map(|c| c.0.as_slice());
+    let res = if let Some(peer) = peer_cert {
+        chat_auth::piv::revoke_credential_verified(
+            state.auth.pool(),
+            user_id,
+            id,
+            chat_auth::piv::PivVerification::LiveMtls { peer_cert_der: peer },
+        )
         .await
-        .map_err(|e| match e {
-            chat_auth::piv::PivError::NotFound => StatusCode::NOT_FOUND,
-            _ => StatusCode::INTERNAL_SERVER_ERROR,
-        })?;
+    } else {
+        chat_auth::piv::revoke_credential(state.auth.pool(), user_id, id).await
+    };
+    res.map_err(|e| match e {
+        chat_auth::piv::PivError::NotFound => StatusCode::NOT_FOUND,
+        chat_auth::piv::PivError::Unauthorized => StatusCode::UNAUTHORIZED,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    })?;
     Ok(StatusCode::NO_CONTENT)
 }
 fn passkeys(state: &AppState) -> Result<&PasskeyRegistry, StatusCode> {
@@ -979,6 +1133,49 @@ async fn pending_generation(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(Json(json!({"request_id": pending})))
 }
+async fn gateway_catalog(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    state
+        .auth
+        .authenticate_session(bearer(&headers)?)
+        .await
+        .map_err(failure)?;
+    let snapshot = state
+        .gateway
+        .as_ref()
+        .and_then(|g| g.snapshot().ok());
+    let catalog = state
+        .catalog
+        .as_deref()
+        .or_else(|| snapshot.as_ref().and_then(|s| s.catalog()))
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let models: Vec<Value> = catalog
+        .models
+        .iter()
+        .map(|(id, m)| {
+            json!({
+                "id": id,
+                "name": m.name,
+                "provider": m.provider,
+                "model_id": m.model_id,
+                "kind": m.kind,
+                "protocol": m.protocol,
+                "capabilities": m.capabilities,
+                "input": m.input,
+                "output": m.output,
+                "documentation": m.documentation,
+                "pricing": m.pricing,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "models": models,
+        "routes": catalog.routes,
+    })))
+}
+
 async fn gateway_model(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -998,7 +1195,7 @@ async fn gateway_model(
         .get("conversation")
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(Json(
-        json!({"name":gateway.model_name(),"model_id":gateway.model_id(),"quote_id":gateway.quote_id(),"reservation_microusd":gateway.max_cost(),"settlement":"manual","accepts_images":gateway.accepts_images()}),
+        json!({"name":gateway.model_name(),"model_id":gateway.model_id(),"quote_id":gateway.quote_id(),"reservation_microusd":gateway.max_cost(),"settlement":"auto","accepts_images":gateway.accepts_images(),"accepts_modalities":gateway.accepts_modalities()}),
     ))
 }
 async fn gateway_models(
@@ -1017,7 +1214,7 @@ async fn gateway_models(
         .snapshot()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(Json(
-        json!({"usages":gateways.iter().map(|(usage, gateway)| json!({"usage":usage, "capability":"chat", "name":gateway.model_name(), "model_id":gateway.model_id(), "quote_id":gateway.quote_id(), "reservation_microusd":gateway.max_cost(), "settlement":"manual", "accepts_images":gateway.accepts_images()})).collect::<Vec<_>>()}),
+        json!({"usages":gateways.iter().map(|(usage, gateway)| json!({"usage":usage, "capability":"chat", "name":gateway.model_name(), "model_id":gateway.model_id(), "quote_id":gateway.quote_id(), "reservation_microusd":gateway.max_cost(), "settlement":"auto", "accepts_images":gateway.accepts_images(), "accepts_modalities":gateway.accepts_modalities()})).collect::<Vec<_>>()}),
     ))
 }
 pub const ASR_BODY_LIMIT: usize = 25_000_000 + 65_548;
@@ -1037,7 +1234,7 @@ async fn audio_models(
         .snapshot()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(Json(
-        json!({"usages":gateways.asr_iter().map(|(usage, gateway)| json!({"usage":usage, "capability":"asr", "name":gateway.model_name(), "model_id":gateway.model_id(), "protocol":gateway.protocol(), "quote_id":gateway.quote_id(), "reservation_microusd":gateway.max_cost(), "settlement":"manual"})).collect::<Vec<_>>()}),
+        json!({"usages":gateways.asr_iter().map(|(usage, gateway)| json!({"usage":usage, "capability":"asr", "name":gateway.model_name(), "model_id":gateway.model_id(), "protocol":gateway.protocol(), "quote_id":gateway.quote_id(), "reservation_microusd":gateway.max_cost(), "settlement":"auto"})).collect::<Vec<_>>()}),
     ))
 }
 #[derive(Deserialize)]
@@ -1106,8 +1303,96 @@ async fn transcribe_audio(
         .await
         .map_err(gateway_error)?;
     Ok(Json(
-        json!({"request_id":metadata.request_id,"text":result.text,"duration_ms":result.duration_ms,"languages":result.languages,"usage":result.usage,"provider_request_id":result.provider_request_id,"settlement":"manual","reserved_microusd":gateway.max_cost()}),
+        json!({"request_id":metadata.request_id,"text":result.text,"duration_ms":result.duration_ms,"languages":result.languages,"usage":result.usage,"provider_request_id":result.provider_request_id,"settlement":"auto","actual_microusd":result.actual_microusd,"reserved_microusd":gateway.max_cost()}),
     ))
+}
+
+async fn live_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    state
+        .auth
+        .authenticate_session(bearer(&headers)?)
+        .await
+        .map_err(failure)?;
+    let gateways = state
+        .gateway
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+        .snapshot()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(json!({
+        "usages": gateways.live_iter().map(|(usage, gateway)| json!({
+            "usage": usage,
+            "capability": gateway.capability(),
+            "name": gateway.model_name(),
+            "model_id": gateway.model_id(),
+            "protocol": gateway.protocol(),
+            "quote_id": gateway.quote_id(),
+            "reservation_microusd": gateway.max_cost(),
+            "settlement": "auto"
+        })).collect::<Vec<_>>()
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveEphemeralRequest {
+    #[serde(flatten)]
+    quote: ToolQuoteCheck,
+    #[serde(default)]
+    target_language: Option<String>,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    voice: Option<String>,
+}
+
+async fn live_ephemeral(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<LiveEphemeralRequest>,
+) -> Result<Json<Value>, StatusCode> {
+    let token = bearer(&headers)?;
+    state.auth.authenticate_session(token).await.map_err(failure)?;
+    let gateways = state
+        .gateway
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+        .snapshot()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let gateway = gateways
+        .live(&body.quote.usage)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if body.quote.expected_quote_id != gateway.quote_id()
+        || body.quote.expected_model_id != gateway.model_id()
+        || body.quote.expected_reservation_microusd != gateway.max_cost()
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    let session = gateway
+        .create_ephemeral(
+            (&state.auth, token),
+            body.quote.request_id,
+            body.target_language.as_deref(),
+            body.instructions.as_deref(),
+            body.voice.as_deref(),
+        )
+        .await
+        .map_err(gateway_error)?;
+    Ok(Json(json!({
+        "request_id": body.quote.request_id,
+        "endpoint": session.endpoint,
+        "model_id": session.model_id,
+        "protocol": session.protocol,
+        "ephemeral_secret": session.ephemeral_secret,
+        "expires_at": session.expires_at,
+        "setup": session.setup,
+        "settlement": "auto",
+        "actual_microusd": session.actual_microusd,
+        "reserved_microusd": gateway.max_cost(),
+    })))
 }
 
 async fn tool_models(
@@ -1134,7 +1419,7 @@ async fn tool_models(
             "protocol": gateway.protocol(),
             "quote_id": gateway.quote_id(),
             "reservation_microusd": gateway.max_cost(),
-            "settlement": "manual"
+            "settlement": "auto"
         })).collect::<Vec<_>>()
     })))
 }
@@ -1192,7 +1477,7 @@ async fn tool_search(
     let token = bearer(&headers)?;
     state.auth.authenticate_session(token).await.map_err(failure)?;
     let gateway = resolve_tool_gateway(&state, &body.quote)?;
-    let response = gateway
+    let out = gateway
         .run_search(
             (&state.auth, token),
             body.quote.request_id,
@@ -1202,7 +1487,8 @@ async fn tool_search(
         )
         .await
         .map_err(gateway_error)?;
-    let results: Vec<Value> = response
+    let results: Vec<Value> = out
+        .value
         .results
         .into_iter()
         .map(|r| {
@@ -1218,8 +1504,9 @@ async fn tool_search(
     Ok(Json(json!({
         "request_id": body.quote.request_id,
         "results": results,
+        "actual_microusd": out.actual_microusd,
         "reserved_microusd": gateway.max_cost(),
-        "settlement": "manual"
+        "settlement": "auto"
     })))
 }
 
@@ -1239,16 +1526,17 @@ async fn tool_fetch(
     let token = bearer(&headers)?;
     state.auth.authenticate_session(token).await.map_err(failure)?;
     let gateway = resolve_tool_gateway(&state, &body.quote)?;
-    let response = gateway
+    let out = gateway
         .run_fetch((&state.auth, token), body.quote.request_id, &body.url)
         .await
         .map_err(gateway_error)?;
     Ok(Json(json!({
         "request_id": body.quote.request_id,
-        "title": response.title,
-        "content": response.content,
+        "title": out.value.title,
+        "content": out.value.content,
+        "actual_microusd": out.actual_microusd,
         "reserved_microusd": gateway.max_cost(),
-        "settlement": "manual"
+        "settlement": "auto"
     })))
 }
 
@@ -1279,11 +1567,12 @@ async fn tool_ocr(
     } else {
         chat_providers::deepseek_tools::OcrPurpose::Text
     };
-    let response = gateway
+    let out = gateway
         .run_ocr((&state.auth, token), body.quote.request_id, bytes, purpose)
         .await
         .map_err(gateway_error)?;
-    let pages: Vec<Value> = response
+    let pages: Vec<Value> = out
+        .value
         .pages
         .into_iter()
         .map(|p| json!({"index": p.index, "text": p.text, "finish_reason": p.finish_reason}))
@@ -1291,8 +1580,9 @@ async fn tool_ocr(
     Ok(Json(json!({
         "request_id": body.quote.request_id,
         "pages": pages,
+        "actual_microusd": out.actual_microusd,
         "reserved_microusd": gateway.max_cost(),
-        "settlement": "manual"
+        "settlement": "auto"
     })))
 }
 
@@ -1304,6 +1594,8 @@ struct ToolTtsRequest {
     text: String,
     #[serde(default)]
     voice: Option<String>,
+    #[serde(default)]
+    language_code: Option<String>,
     #[serde(default)]
     filter_markdown: bool,
 }
@@ -1317,27 +1609,26 @@ async fn tool_tts(
     let token = bearer(&headers)?;
     state.auth.authenticate_session(token).await.map_err(failure)?;
     let gateway = resolve_tool_gateway(&state, &body.quote)?;
-    let voice = match body.voice.as_deref() {
-        Some("tide") => chat_providers::deepseek_tools::Voice::Tide,
-        _ => chat_providers::deepseek_tools::Voice::Stella,
-    };
-    let speech = gateway
+    let out = gateway
         .run_tts(
             (&state.auth, token),
             body.quote.request_id,
             &body.text,
-            voice,
+            body.voice.as_deref(),
+            body.language_code.as_deref(),
             chat_providers::deepseek_tools::AudioFormat::Wav,
             body.filter_markdown,
         )
         .await
         .map_err(gateway_error)?;
+    let (mime, audio_bytes) = out.value;
     Ok(Json(json!({
         "request_id": body.quote.request_id,
-        "audio_base64": base64::engine::general_purpose::STANDARD.encode(&speech.bytes),
-        "mime": "audio/wav",
+        "audio_base64": base64::engine::general_purpose::STANDARD.encode(&audio_bytes),
+        "mime": mime,
+        "actual_microusd": out.actual_microusd,
         "reserved_microusd": gateway.max_cost(),
-        "settlement": "manual"
+        "settlement": "auto"
     })))
 }
 
@@ -1377,11 +1668,12 @@ async fn tool_image_gen(
         safety_identifier: None,
         svg: None,
     };
-    let generated = gateway
+    let out = gateway
         .run_image_gen((&state.auth, token), body.quote.request_id, options)
         .await
         .map_err(gateway_error)?;
-    let images: Vec<Value> = generated
+    let images: Vec<Value> = out
+        .value
         .images
         .into_iter()
         .map(|img| {
@@ -1401,8 +1693,9 @@ async fn tool_image_gen(
     Ok(Json(json!({
         "request_id": body.quote.request_id,
         "images": images,
+        "actual_microusd": out.actual_microusd,
         "reserved_microusd": gateway.max_cost(),
-        "settlement": "manual"
+        "settlement": "auto"
     })))
 }
 
@@ -1454,6 +1747,118 @@ async fn save_memory(
     Ok(Json(json!({ "revision": revision })))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct OptionalRevision {
+    #[serde(default)]
+    expected_revision: Option<i64>,
+}
+
+/// Extract an optional optimistic-locking revision from query parameters and/or JSON body.
+fn parse_optional_revision(
+    query: OptionalRevision,
+    body: &[u8],
+) -> Result<Option<i64>, StatusCode> {
+    let body_rev = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<OptionalRevision>(body)
+            .map_err(|_| StatusCode::BAD_REQUEST)?
+            .expected_revision
+    };
+    match (query.expected_revision, body_rev) {
+        (Some(q), Some(b)) if q != b => Err(StatusCode::BAD_REQUEST),
+        (q, b) => Ok(b.or(q)),
+    }
+}
+
+/// Format a Dreaming configuration record as JSON.
+fn dream_config_json(cfg: &chat_store::DreamConfigRecord) -> Value {
+    json!({
+        "owner_id": cfg.owner_id,
+        "enabled": cfg.enabled,
+        "interval_seconds": cfg.interval_seconds,
+        "next_due_unix": cfg.next_due_unix,
+        "last_run_unix": cfg.last_run_unix,
+    })
+}
+
+fn dream_error(error: dreaming::DreamError) -> StatusCode {
+    match error {
+        dreaming::DreamError::NoRoute | dreaming::DreamError::NotFound => StatusCode::NOT_FOUND,
+        dreaming::DreamError::Disabled => StatusCode::CONFLICT,
+        dreaming::DreamError::Memory(_) => StatusCode::BAD_REQUEST,
+        dreaming::DreamError::Store(e) => store_error(e),
+        dreaming::DreamError::Gateway(e) => gateway_error(e),
+    }
+}
+
+async fn delete_memory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<OptionalRevision>,
+    body: bytes::Bytes,
+) -> Result<StatusCode, StatusCode> {
+    let expected_revision = parse_optional_revision(query, &body)?;
+    store(&state)?
+        .delete_memory(bearer(&headers)?, expected_revision)
+        .await
+        .map_err(store_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn dream_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    let cfg = store(&state)?
+        .get_dream_config(bearer(&headers)?)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(dream_config_json(&cfg)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateDreamConfigRequest {
+    enabled: bool,
+    interval_seconds: i64,
+}
+
+async fn update_dream_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<UpdateDreamConfigRequest>,
+) -> Result<Json<Value>, StatusCode> {
+    let cfg = store(&state)?
+        .set_dream_config(bearer(&headers)?, body.enabled, body.interval_seconds)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(dream_config_json(&cfg)))
+}
+
+async fn trigger_dream(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    let (_, user) = state
+        .auth
+        .authenticate_session(bearer(&headers)?)
+        .await
+        .map_err(failure)?;
+    let store = store(&state)?;
+    let gateways = state.gateway.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let outcome = dreaming::run_dream_for_owner(store, gateways, user)
+        .await
+        .map_err(dream_error)?;
+    Ok(Json(json!({
+        "revision": outcome.revision,
+        "store_revision": outcome.store_revision,
+        "actual_microusd": outcome.actual_microusd,
+        "fact_count": outcome.fact_count,
+    })))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SaveSkillsRequest {
@@ -1488,6 +1893,20 @@ async fn save_skills(
         .await
         .map_err(store_error)?;
     Ok(Json(json!({ "revision": revision })))
+}
+
+async fn delete_skills(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<OptionalRevision>,
+    body: bytes::Bytes,
+) -> Result<StatusCode, StatusCode> {
+    let expected_revision = parse_optional_revision(query, &body)?;
+    store(&state)?
+        .delete_skills(bearer(&headers)?, expected_revision)
+        .await
+        .map_err(store_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn default_usage() -> String {
@@ -1549,7 +1968,7 @@ async fn generate(
         .await
         .map_err(gateway_error)?;
     Ok(Json(
-        json!({"request_id":body.request_id,"text":response.text,"refusal":response.refusal,"incomplete":response.incomplete,"settlement":"manual","reserved_microusd":gateway.max_cost()}),
+        json!({"request_id":body.request_id,"text":response.text,"refusal":response.refusal,"incomplete":response.incomplete,"settlement":"auto","actual_microusd":response.actual_microusd,"reserved_microusd":gateway.max_cost()}),
     ))
 }
 #[derive(Deserialize)]
@@ -1637,7 +2056,7 @@ async fn generate_images(
         .await
         .map_err(gateway_error)?;
     Ok(Json(
-        json!({"request_id":metadata.request_id,"text":response.text,"refusal":response.refusal,"incomplete":response.incomplete,"settlement":"manual","reserved_microusd":gateway.max_cost()}),
+        json!({"request_id":metadata.request_id,"text":response.text,"refusal":response.refusal,"incomplete":response.incomplete,"settlement":"auto","actual_microusd":response.actual_microusd,"reserved_microusd":gateway.max_cost()}),
     ))
 }
 fn gateway_error(error: gateway::GatewayError) -> StatusCode {
@@ -1718,12 +2137,28 @@ async fn budget(
         .ledger
         .as_ref()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if let Ok(Some(default_limit)) = ledger.default_user_limit().await {
+        let _ = ledger.ensure_user_account(user_id, default_limit).await;
+    }
     let (service, user) = ledger
         .balances(user_id)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let encode = |balance: chat_budget::Balance| json!({"limit_microusd":balance.limit_microusd,"spent_microusd":balance.spent_microusd,"reserved_microusd":balance.reserved_microusd});
     Ok(Json(json!({"service":encode(service),"user":encode(user)})))
+}
+async fn rotate_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    let session = state
+        .auth
+        .rotate_session(bearer(&headers)?)
+        .await
+        .map_err(failure)?;
+    Ok(Json(
+        json!({"session_id":session.id,"session_token":session.token.as_str()}),
+    ))
 }
 async fn account(
     State(state): State<AppState>,
@@ -2097,7 +2532,7 @@ mod boundary_tests {
             static_requests: VecDeque::new(),
         };
         assert!(window.admit(start, RequestClass::General));
-        for _ in 0..29 {
+        for _ in 0..119 {
             assert!(window.admit(start + Duration::from_secs(59), RequestClass::General));
         }
         assert!(window.admit(start + Duration::from_secs(60), RequestClass::General));

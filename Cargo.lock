@@ -750,19 +750,25 @@ dependencies = [
 name = "chat-client"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "chat-core",
  "chat-local",
  "h3",
  "h3-quinn",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "quinn",
  "rcgen",
  "reqwest",
  "rustls",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "uuid",
+ "webpki-roots 1.0.12",
  "zeroize",
 ]
 

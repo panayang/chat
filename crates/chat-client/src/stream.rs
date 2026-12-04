@@ -98,8 +98,9 @@ impl Decoder {
                     Ok(None)
                 }
                 Some("completed") | Some("error") => {
+                    let settlement = value["settlement"].as_str();
                     if identifier(&value["request_id"])? != self.request_id
-                        || value["settlement"] != "manual"
+                        || !matches!(settlement, Some("auto" | "manual"))
                         || integer(&value, "reserved_microusd")? != self.reservation
                         || self.reservation <= 0
                     {
@@ -114,6 +115,16 @@ impl Decoder {
                                 .into(),
                         );
                     }
+                    let actual_microusd = if value.get("actual_microusd").is_none_or(Value::is_null)
+                    {
+                        None
+                    } else {
+                        let amount = integer(&value, "actual_microusd")?;
+                        if amount < 0 {
+                            return Err("invalid server stream".into());
+                        }
+                        Some(amount)
+                    };
                     let text = value["text"]
                         .as_str()
                         .ok_or("invalid server stream")?
@@ -136,6 +147,7 @@ impl Decoder {
                         refusal,
                         incomplete,
                         reserved_microusd: self.reservation,
+                        actual_microusd,
                     }))
                 }
                 _ => Err("invalid server stream".into()),

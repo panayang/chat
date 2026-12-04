@@ -735,8 +735,44 @@ async fn register_login_and_revoke_with_loopback_boundaries() {
         .await
         .unwrap();
     assert_eq!(generated.text, "mock answer");
+    assert_eq!(generated.actual_microusd, Some(0));
     assert!(provider.skill_seen.load(Ordering::SeqCst));
     assert!(!provider.snapshot_seen.load(Ordering::SeqCst));
+    assert!(
+        client
+            .pending_reservations(&network_token.token, None)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    let failing = prompt_tree
+        .edit_prompt(
+            prompt,
+            vec![Content::Text {
+                text: "provider failure".into(),
+            }],
+            MemoryPolicy {
+                read: false,
+                write: false,
+            },
+        )
+        .unwrap();
+    let fail_request = uuid::Uuid::new_v4();
+    assert!(
+        client
+            .generate(
+                &network_token.token,
+                fail_request,
+                &prompt_tree,
+                failing,
+                chat_core::AnswerLanguage::Auto,
+                &model_info,
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     let pending_page = client
         .pending_reservations(&network_token.token, None)
         .await
@@ -745,9 +781,9 @@ async fn register_login_and_revoke_with_loopback_boundaries() {
         pending_page
             .items
             .iter()
-            .any(|entry| entry.request_id == request_id
+            .any(|entry| entry.request_id == fail_request
                 && entry.conversation_id == Some(prompt_tree.id)
-                && entry.leaf_id == Some(prompt))
+                && entry.leaf_id == Some(failing))
     );
     assert!(
         client
@@ -779,14 +815,14 @@ async fn register_login_and_revoke_with_loopback_boundaries() {
     let client = chat_client::DevelopmentClient::new(port).unwrap();
     assert_eq!(
         client
-            .pending_generation(&network_token.token, prompt_tree.id, prompt)
+            .pending_generation(&network_token.token, prompt_tree.id, failing)
             .await
             .unwrap(),
-        Some(request_id)
+        Some(fail_request)
     );
     assert_eq!(
         client
-            .pending_generation(&bob.token, prompt_tree.id, prompt)
+            .pending_generation(&bob.token, prompt_tree.id, failing)
             .await
             .unwrap(),
         None
@@ -797,21 +833,21 @@ async fn register_login_and_revoke_with_loopback_boundaries() {
                 &network_token.token,
                 uuid::Uuid::new_v4(),
                 &prompt_tree,
-                prompt,
+                failing,
                 chat_core::AnswerLanguage::Auto,
                 &model_info
             )
             .await
             .is_err()
     );
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     assert!(
         client
             .generate(
                 &network_token.token,
-                request_id,
+                fail_request,
                 &prompt_tree,
-                prompt,
+                failing,
                 chat_core::AnswerLanguage::Auto,
                 &model_info
             )
@@ -824,42 +860,16 @@ async fn register_login_and_revoke_with_loopback_boundaries() {
                 &bob.token,
                 uuid::Uuid::new_v4(),
                 &prompt_tree,
-                prompt,
+                failing,
                 chat_core::AnswerLanguage::Auto,
                 &model_info
             )
             .await
             .is_err()
     );
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
-    let failing = prompt_tree
-        .edit_prompt(
-            prompt,
-            vec![Content::Text {
-                text: "provider failure".into(),
-            }],
-            MemoryPolicy {
-                read: false,
-                write: false,
-            },
-        )
-        .unwrap();
-    assert!(
-        client
-            .generate(
-                &network_token.token,
-                uuid::Uuid::new_v4(),
-                &prompt_tree,
-                failing,
-                chat_core::AnswerLanguage::Auto,
-                &model_info,
-            )
-            .await
-            .is_err()
-    );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     let balance = ledger.user_balance(user.parse().unwrap()).await.unwrap();
-    assert_eq!(balance.reserved_microusd, 400_000);
+    assert_eq!(balance.reserved_microusd, 200_000);
     assert_eq!(balance.spent_microusd, 0);
     let other_prompt = prompt_tree
         .edit_prompt(
@@ -882,6 +892,10 @@ async fn register_login_and_revoke_with_loopback_boundaries() {
             chat_core::AnswerLanguage::Auto,
             &model_info,
         )
+        .await
+        .unwrap();
+    ledger
+        .set_user_limit(user.parse().unwrap(), 300_000)
         .await
         .unwrap();
     let over_limit = prompt_tree
@@ -912,12 +926,16 @@ async fn register_login_and_revoke_with_loopback_boundaries() {
     assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
     assert!(!provider.other_branch_seen.load(Ordering::SeqCst));
     ledger
-        .settle(request_id, user.parse().unwrap(), 0)
+        .settle(fail_request, user.parse().unwrap(), 0)
+        .await
+        .unwrap();
+    ledger
+        .set_user_limit(user.parse().unwrap(), 750_000)
         .await
         .unwrap();
     assert_eq!(
         client
-            .pending_generation(&network_token.token, prompt_tree.id, prompt)
+            .pending_generation(&network_token.token, prompt_tree.id, failing)
             .await
             .unwrap(),
         None
@@ -928,7 +946,7 @@ async fn register_login_and_revoke_with_loopback_boundaries() {
             .await
             .unwrap()
             .reserved_microusd,
-        400_000
+        0
     );
     let private = client
         .create_share(
@@ -1076,10 +1094,8 @@ async fn register_login_and_revoke_with_loopback_boundaries() {
     assert_eq!(image_result.text, "image answer");
     assert!(provider.image_seen.load(Ordering::SeqCst));
     let (_, image_after) = ledger.balances(stream_user).await.unwrap();
-    assert_eq!(
-        image_after.reserved_microusd,
-        image_before.reserved_microusd + model_info.reservation_microusd
-    );
+    assert_eq!(image_result.actual_microusd, Some(0));
+    assert_eq!(image_after.reserved_microusd, image_before.reserved_microusd);
     assert!(
         image_client
             .generate_with_images(
@@ -1200,7 +1216,7 @@ async fn register_login_and_revoke_with_loopback_boundaries() {
         assert_eq!(events[0]["text"], "provisional");
         assert_eq!(events[1]["type"], terminal);
         assert_eq!(events[1]["request_id"], request_id.to_string());
-        assert_eq!(events[1]["settlement"], "manual");
+        assert_eq!(events[1]["settlement"], "auto");
         if terminal == "error" {
             assert_eq!(events[1]["error"], "outcome_unknown");
         }
@@ -1369,7 +1385,7 @@ async fn register_login_and_revoke_with_loopback_boundaries() {
     assert_eq!(result.reserved_microusd, 125_000);
     assert!(provider.alternate_seen.load(Ordering::SeqCst));
     let (_, after) = ledger.balances(stream_user).await.unwrap();
-    assert_eq!(after.reserved_microusd - before.reserved_microusd, 925_000);
+    assert_eq!(after.reserved_microusd - before.reserved_microusd, 400_000);
     // Replacing a route with the same model and price still invalidates its old quote.
     let old_snapshot = live_registry.snapshot().unwrap();
     let replacement_model =
@@ -1796,7 +1812,7 @@ async fn register_login_and_revoke_with_loopback_boundaries() {
         .0,
         StatusCode::UNAUTHORIZED
     );
-    for _ in 0..30 {
+    for _ in 0..120 {
         assert_eq!(
             call(
                 &app,
@@ -1828,6 +1844,255 @@ async fn register_login_and_revoke_with_loopback_boundaries() {
         .0,
         StatusCode::TOO_MANY_REQUESTS
     );
+}
+
+#[tokio::test]
+#[ignore = "requires CHAT_TEST_DATABASE_URL pointing to a disposable database"]
+async fn session_rotation_dreaming_and_auto_budget_work_end_to_end() {
+    struct PricedMock;
+    impl chat_server::gateway::Provider for PricedMock {
+        fn generate<'a>(
+            &'a self,
+            _model: &'a chat_core::Model,
+            _tree: &'a Conversation,
+            _leaf: uuid::Uuid,
+            _: u32,
+            instructions: Option<&'a str>,
+        ) -> chat_server::gateway::ProviderFuture<'a> {
+            Box::pin(async move {
+                let text = if instructions
+                    .is_some_and(|i| i.contains("Dream") || i.contains("L1") || i.contains("facts"))
+                {
+                    "L1 summary: prefers Rust and dark Zed minimalist UI.".to_owned()
+                } else {
+                    "priced reply".to_owned()
+                };
+                Ok(chat_providers::Response {
+                    text,
+                    refusal: None,
+                    incomplete: false,
+                    usage: Some(chat_providers::Usage {
+                        input_tokens: 100_000,
+                        output_tokens: 50_000,
+                    }),
+                })
+            })
+        }
+        fn generate_with_images<'a>(
+            &'a self,
+            _: &'a chat_core::Model,
+            _: &'a Conversation,
+            _: uuid::Uuid,
+            _: u32,
+            _: Option<&'a str>,
+            _: &'a chat_server::gateway::ImageSet,
+        ) -> chat_server::gateway::ProviderFuture<'a> {
+            Box::pin(async move { Err(chat_providers::Error::InvalidInput) })
+        }
+        fn generate_stream<'a>(
+            &'a self,
+            _: &'a chat_core::Model,
+            _: &'a Conversation,
+            _: uuid::Uuid,
+            _: u32,
+            _: Option<&'a str>,
+            on_delta: &'a mut (dyn FnMut(chat_providers::DeltaKind, &str) + Send),
+        ) -> chat_server::gateway::ProviderFuture<'a> {
+            Box::pin(async move {
+                on_delta(chat_providers::DeltaKind::Text, "streamed");
+                Ok(chat_providers::Response {
+                    text: "streamed".into(),
+                    refusal: None,
+                    incomplete: false,
+                    usage: Some(chat_providers::Usage {
+                        input_tokens: 100_000,
+                        output_tokens: 50_000,
+                    }),
+                })
+            })
+        }
+    }
+
+    let url = std::env::var("CHAT_TEST_DATABASE_URL").expect("disposable database required");
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&url)
+        .await
+        .unwrap();
+    let auth = Registration::new(pool.clone(), [13; 32]);
+    auth.migrate().await.unwrap();
+    let store = Store::new(pool.clone(), auth.clone(), [14; 32]);
+    store.migrate().await.unwrap();
+    let ledger = chat_budget::Ledger::new(pool.clone());
+    ledger.migrate().await.unwrap();
+    ledger.set_service_limit(5_000_000).await.unwrap();
+    ledger.set_default_user_limit(1_500_000).await.unwrap();
+
+    let catalog =
+        chat_core::Catalog::from_toml(include_str!("../../../config/models.example.toml")).unwrap();
+    let model = catalog.models["deepseek_flash"].clone();
+    let priced = Arc::new(PricedMock);
+    let gw_conv =
+        chat_server::gateway::Gateway::new(ledger.clone(), model.clone(), priced.clone(), 400_000, 512)
+            .unwrap();
+    let gw_dream =
+        chat_server::gateway::Gateway::new(ledger.clone(), model.clone(), priced.clone(), 400_000, 512)
+            .unwrap();
+    let gateways = chat_server::gateway::GatewaySet::new(
+        [
+            ("conversation".to_owned(), gw_conv),
+            ("memory_summary".to_owned(), gw_dream),
+        ]
+        .into_iter()
+        .collect(),
+    )
+    .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = router(
+        AppState::new(auth.clone(), port)
+            .with_store(store)
+            .with_ledger(ledger)
+            .with_catalog(catalog)
+            .with_gateways(gateways),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = chat_client::DevelopmentClient::new(port).unwrap();
+    let invite = auth.create_invite(600).await.unwrap();
+    let pending = client
+        .register(&invite, "dream_user", "Another long passphrase 918273!")
+        .await
+        .unwrap();
+    let secret = client.start_totp(&pending).await.unwrap();
+    let secret_bytes = data_encoding::BASE32_NOPAD.decode(secret.as_bytes()).unwrap();
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp()))::bigint")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let code = totp_sha512(&secret_bytes, now as u64).unwrap();
+    client
+        .confirm_totp(&pending, std::str::from_utf8(&code).unwrap())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE auth_users SET last_totp_counter=floor(extract(epoch from clock_timestamp())/30)::bigint-1 WHERE id=$1")
+        .bind(pending.user_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let challenge = client
+        .password("dream_user", "Another long passphrase 918273!")
+        .await
+        .unwrap();
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp()))::bigint")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let code = totp_sha512(&secret_bytes, now as u64).unwrap();
+    let session = client
+        .totp(&challenge, std::str::from_utf8(&code).unwrap())
+        .await
+        .unwrap();
+
+    // Default user budget limit is auto-provisioned without manual per-user intervention.
+    let budget = client.budget(&session.token).await.unwrap();
+    assert_eq!(budget.user.limit_microusd, 1_500_000);
+    assert_eq!(budget.user.spent_microusd, 0);
+    assert_eq!(budget.user.reserved_microusd, 0);
+
+    // Catalog endpoint returns models and route mapping.
+    let cat_json = client.catalog(&session.token).await.unwrap();
+    assert!(!cat_json["models"].as_array().unwrap().is_empty());
+
+    // Session rotation mints new token and revokes the previous token immediately.
+    let rotated = client.rotate_session(&session.token).await.unwrap();
+    assert_ne!(rotated.id, session.id);
+    assert_ne!(rotated.token.as_str(), session.token.as_str());
+    assert!(client.account_id(&session.token).await.is_err());
+    assert_eq!(
+        client.account_id(&rotated.token).await.unwrap(),
+        pending.user_id
+    );
+
+    // Auto-settled non-zero spend on conversation request.
+    let quote = client.gateway_model(&rotated.token).await.unwrap();
+    let mut conv = Conversation::new("auto settle");
+    let leaf = conv
+        .append(
+            None,
+            Role::User,
+            vec![Content::Text {
+                text: "compute cost".into(),
+            }],
+            MemoryPolicy {
+                read: false,
+                write: false,
+            },
+        )
+        .unwrap();
+    let generated = client
+        .generate(
+            &rotated.token,
+            uuid::Uuid::new_v4(),
+            &conv,
+            leaf,
+            chat_core::AnswerLanguage::Auto,
+            &quote,
+        )
+        .await
+        .unwrap();
+    assert!(generated.actual_microusd.unwrap() > 0);
+    let after_gen = client.budget(&rotated.token).await.unwrap();
+    assert_eq!(after_gen.user.reserved_microusd, 0);
+    assert_eq!(
+        after_gen.user.spent_microusd,
+        generated.actual_microusd.unwrap()
+    );
+
+    // Dreaming configuration + manual L2 -> L1 compression trigger.
+    let cfg = client.update_dream_config(&rotated.token, true, 3600).await.unwrap();
+    assert!(cfg.enabled);
+    assert_eq!(cfg.interval_seconds, 3600);
+    let loaded_cfg = client.dream_status(&rotated.token).await.unwrap();
+    assert!(loaded_cfg.enabled);
+    let mut mem = chat_core::memory::MemoryStore::new(pending.user_id);
+    mem.set_enabled(true).unwrap();
+    mem.user_upsert(
+        None,
+        chat_core::memory::FactInput {
+            category: "preference".into(),
+            text: "Prefers Zed minimalist layout in Rust".into(),
+            tags: Default::default(),
+        },
+    )
+    .unwrap();
+    let mem_rev = client.save_memory(&rotated.token, &mem, None).await.unwrap();
+    assert_eq!(mem_rev, 0);
+    let outcome = client.trigger_dream(&rotated.token).await.unwrap();
+    assert_eq!(outcome.fact_count, 1);
+    assert!(outcome.actual_microusd > 0);
+    let (_, after_dream_mem) = client.load_memory(&rotated.token, pending.user_id).await.unwrap();
+    assert!(
+        after_dream_mem
+            .user_summary()
+            .is_some_and(|summary| !summary.is_empty())
+    );
+
+    // Memory & Skills delete endpoints cleanly remove blobs.
+    client.delete_memory(&rotated.token, None).await.unwrap();
+    assert!(client.load_memory(&rotated.token, pending.user_id).await.is_err());
+    server.abort();
+    pool.close().await;
 }
 
 #[tokio::test]

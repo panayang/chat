@@ -42,7 +42,7 @@ async fn rejected_origins_do_not_consume_legitimate_quota() {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
     }
-    for _ in 0..30 {
+    for _ in 0..120 {
         let response = app
             .clone()
             .oneshot(request(&["localhost:3001"], &["http://localhost:3001"]))
@@ -195,7 +195,7 @@ async fn credential_management_has_a_separate_bounded_quota() {
         .await,
         StatusCode::TOO_MANY_REQUESTS
     );
-    for _ in 0..6 {
+    for _ in 0..96 {
         assert_eq!(send("GET", "/health").await, StatusCode::OK);
     }
     assert_eq!(send("GET", "/health").await, StatusCode::TOO_MANY_REQUESTS);

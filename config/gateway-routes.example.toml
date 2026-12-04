@@ -1,9 +1,12 @@
 # Development only. Values are examples, not verified prices or safe cost bounds.
-# Route names must refer to chat routes in models.example.toml.
+# Route names must refer to `[routes.<usage>]` in `models.example.toml`
+# (conversation, memory_summary, search, ocr, read_aloud, transcription,
+# image_generation, live_conversation, live_translation).
 # Keep API keys in the named environment variables, never in this file.
-# On Unix a usage may instead specify key_file = "/absolute/path/to/key";
+# On Unix a usage may instead specify `key_file = "/absolute/path/to/key"`;
 # use an owner-only regular file owned by the service account (e.g. mode 0600).
-# Choose exactly one of key_env and key_file for each usage.
+# Choose exactly one of `key_env` and `key_file` for each usage.
+
 [usages.conversation]
 key_env = "CHAT_OPENAI_KEY"
 max_microusd = 500000
@@ -14,9 +17,37 @@ key_env = "CHAT_DEEPSEEK_KEY"
 max_microusd = 500000
 max_output_tokens = 1024
 
-# Optional speech-to-text route; catalog routes.transcription selects the
-# configured OpenAI or DeepSeek ASR model. max_microusd is the operator's
-# verified upper bound per request. No text output limit applies.
+# Optional web search route (`[routes.search]`, DeepSeek Search / Gemini Grounding).
+# [usages.search]
+# key_env = "CHAT_DEEPSEEK_KEY"
+# max_microusd = 100000
+
+# Optional document OCR route (`[routes.ocr]`, DeepSeek OCR / Gemini Vision).
+# [usages.ocr]
+# key_env = "CHAT_DEEPSEEK_KEY"
+# max_microusd = 250000
+
+# Optional read-aloud TTS route (`[routes.read_aloud]`, DeepSeek TTS / Gemini TTS).
+# [usages.read_aloud]
+# key_env = "CHAT_DEEPSEEK_KEY"
+# max_microusd = 100000
+
+# Optional speech-to-text ASR route (`[routes.transcription]`, OpenAI Transcribe / DeepSeek ASR / Gemini ASR).
 # [usages.transcription]
+# key_env = "CHAT_OPENAI_KEY"
+# max_microusd = 500000
+
+# Optional image generation route (`[routes.image_generation]`, OpenAI / Gemini / Agnes Image).
+# [usages.image_generation]
+# key_env = "CHAT_OPENAI_KEY"
+# max_microusd = 500000
+
+# Optional realtime/live audio route (`[routes.live_conversation]`, OpenAI Realtime / Gemini Live).
+# [usages.live_conversation]
+# key_env = "CHAT_OPENAI_KEY"
+# max_microusd = 500000
+
+# Optional live translation route (`[routes.live_translation]`, OpenAI / Gemini Live Translation).
+# [usages.live_translation]
 # key_env = "CHAT_OPENAI_KEY"
 # max_microusd = 500000

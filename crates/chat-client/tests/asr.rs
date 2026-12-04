@@ -45,7 +45,7 @@ async fn asr_quotes_and_audio_envelope_round_trip() {
             assert!(header.contains("authorization: bearer session-test"));
             let body=if step == 0 {
                 assert!(header.starts_with("get /api/audio/models "));
-                serde_json::json!({"usages":[{"usage":"transcription","capability":"asr","name":"Mock ASR","model_id":"gpt-transcribe","protocol":"openai_transcription","quote_id":quote_id,"reservation_microusd":500,"settlement":"manual"}]})
+                serde_json::json!({"usages":[{"usage":"transcription","capability":"asr","name":"Mock ASR","model_id":"gpt-transcribe","protocol":"openai_transcription","quote_id":quote_id,"reservation_microusd":500,"settlement":"auto"}]})
             } else {
                 assert!(header.starts_with("post /api/audio/transcriptions "));
                 assert!(header.contains("content-type: application/octet-stream"));
@@ -54,7 +54,7 @@ async fn asr_quotes_and_audio_envelope_round_trip() {
                 let metadata:serde_json::Value=serde_json::from_slice(&body[12..12+n]).unwrap();
                 assert_eq!(metadata["usage"],"transcription"); assert_eq!(metadata["options"]["format"],"wav");
                 assert_eq!(metadata["options"]["prompt"],"meeting"); assert_eq!(&body[12+n..],b"fake audio");
-                serde_json::json!({"request_id":request_id,"text":"hello","duration_ms":null,"languages":["en"],"usage":{"seconds":1},"provider_request_id":null,"settlement":"manual","reserved_microusd":500})
+                serde_json::json!({"request_id":request_id,"text":"hello","duration_ms":null,"languages":["en"],"usage":{"seconds":1},"provider_request_id":null,"settlement":"auto","actual_microusd":120,"reserved_microusd":500})
             }.to_string();
             write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
         }
@@ -83,5 +83,6 @@ async fn asr_quotes_and_audio_envelope_round_trip() {
     assert_eq!(output.text, "hello");
     assert_eq!(output.languages, ["en"]);
     assert_eq!(output.reserved_microusd, 500);
+    assert_eq!(output.actual_microusd, Some(120));
     server.join().unwrap();
 }

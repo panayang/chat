@@ -211,20 +211,51 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
             let store = Store::new(pool.clone(), auth.clone(), data_key);
             let ledger = Ledger::new(pool.clone());
+            let default_user_limit = match std::env::var("CHAT_DEFAULT_USER_LIMIT_MICROUSD") {
+                Ok(raw) => Some(raw.parse::<i64>()?),
+                Err(std::env::VarError::NotPresent) => {
+                    if ledger.default_user_limit().await?.is_none() {
+                        Some(20_000_000)
+                    } else {
+                        None
+                    }
+                }
+                Err(err) => return Err(err.into()),
+            };
+            if let Some(limit) = default_user_limit {
+                ledger.set_default_user_limit(limit).await?;
+            }
+            if let Ok(service_limit) = std::env::var("CHAT_DEFAULT_SERVICE_LIMIT_MICROUSD") {
+                ledger
+                    .set_service_limit(service_limit.parse::<i64>()?)
+                    .await?;
+            }
             let mut state = AppState::new(auth, port)
-                .with_store(store)
+                .with_store(store.clone())
                 .with_ledger(ledger.clone());
+            if let Some(catalog_path) = std::env::var_os("CHAT_MODELS_PATH") {
+                let catalog_path = std::path::PathBuf::from(catalog_path);
+                let catalog = chat_core::Catalog::from_toml(
+                    &read_bounded(&catalog_path, 512 * 1024)?,
+                )?;
+                state = state.with_catalog(catalog);
+            }
             if std::env::var("CHAT_DEV_PASSKEYS").ok().as_deref() == Some("1") {
+                let rp_id = std::env::var("CHAT_WEBAUTHN_RP_ID")
+                    .unwrap_or_else(|_| "chat.apich.org".into());
+                let origin = std::env::var("CHAT_WEBAUTHN_ORIGIN")
+                    .unwrap_or_else(|_| "https://chat.apich.org".into());
                 let registry = chat_auth::passkey_registry::PasskeyRegistry::new(
                     state.auth.clone(),
-                    "chat.apich.org",
-                    "https://chat.apich.org",
+                    &rp_id,
+                    &origin,
                 )?;
                 state = state.with_passkeys(registry);
                 eprintln!(
-                    "development passkey API enabled with fixed RP origin; do not use real credentials"
+                    "passkey API enabled (RP ID: {rp_id}); ensure origin matches deployed host"
                 );
             }
+            let mut _dream_worker = None;
             if std::env::var("CHAT_GATEWAY_ENABLED").ok().as_deref() == Some("1") {
                 let catalog_path = std::path::PathBuf::from(
                     std::env::var_os("CHAT_MODELS_PATH").ok_or("CHAT_MODELS_PATH required")?,
@@ -264,8 +295,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     )?;
                     state = state.with_gateway(gateway);
                 }
+                if let Some(gateways) = state.gateway_registry() {
+                    _dream_worker = Some(chat_server::dreaming::spawn_dreaming_worker(
+                        store.clone(),
+                        gateways,
+                    ));
+                }
                 eprintln!(
-                    "development gateway enabled; operator must verify cost bound; all calls remain reserved until reconciled"
+                    "gateway enabled with automatic micro-USD settlement and background dreaming worker"
                 );
             }
             let address = if network {

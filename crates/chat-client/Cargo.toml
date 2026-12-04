@@ -7,18 +7,25 @@ publish = false
 [dependencies]
 chat-core = { path = "../chat-core" }
 chat-local = { path = "../chat-local" }
+base64 = "0.22"
 bytes = "1"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-rustls = { version = "0.23.47", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
-tokio = { version = "1", features = ["net", "rt", "time"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rustls = { version = "0.23.47", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
 serde_json = "1"
+tokio = { version = "1", features = ["net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 uuid = "1"
+webpki-roots = "1.0"
 zeroize = { version = "1", features = ["alloc"] }
 
 [dev-dependencies]
+hyper = { version = "1", features = ["server", "http1"] }
 rcgen = "0.14.10"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
