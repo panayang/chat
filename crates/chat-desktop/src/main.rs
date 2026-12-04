@@ -8,6 +8,9 @@ mod desktop_style;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod imagegen;
 mod images;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod fido2;
+mod markdown_view;
 mod model_form;
 mod native_math;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -76,9 +79,25 @@ pub(crate) fn run_app() -> iced::Result {
     let _ = server_connection::client();
     let app = iced::application(
         || {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            let spend_task = Task::perform(
+                async {
+                    let ledger = imagegen::budget_ledger().await.ok()?;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()?
+                        .as_secs() as i64;
+                    let bal = ledger.balance().await.ok();
+                    let auto = ledger.auto_policy(now).await.ok();
+                    Some(bal.map(|b| b.committed_microusd).unwrap_or(0) + auto.map(|a| a.spent_microusd).unwrap_or(0))
+                },
+                |v| Message::SpendLoaded(v.unwrap_or(0)),
+            );
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            let spend_task = Task::none();
             (
                 Chat::default(),
-                iced::system::theme().map(Message::SystemTheme),
+                Task::batch([iced::system::theme().map(Message::SystemTheme), spend_task]),
             )
         },
         update,
@@ -86,39 +105,89 @@ pub(crate) fn run_app() -> iced::Result {
     )
     .title("Chat")
     .theme(|chat: &Chat| chat.theme.iced_theme(chat.system_theme))
-    .subscription(|_| {
-        let subscriptions = vec![
+    .subscription(|chat: &Chat| {
+        #[allow(unused_mut)]
+        let mut subscriptions = vec![
             iced::system::theme_changes().map(Message::SystemTheme),
             iced::time::every(Duration::from_secs(10)).map(|_| Message::SummaryTick),
         ];
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if let Some(dir) = chat.catalog_path.as_ref().and_then(|p| p.parent().map(std::path::Path::to_path_buf)) {
+            subscriptions.push(iced::Subscription::run_with(dir, |watch_dir| {
+                let watch_dir = watch_dir.clone();
+                futures_util::stream::unfold(None::<(notify::RecommendedWatcher, tokio::sync::mpsc::UnboundedReceiver<()>)>, move |state| {
+                    let watch_dir = watch_dir.clone();
+                    async move {
+                        let (watcher, mut rx) = match state {
+                            Some(s) => s,
+                            None => {
+                                use notify::Watcher;
+                                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                                let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                                    if let Ok(ev) = res && matches!(ev.kind, notify::EventKind::Modify(_) | notify::EventKind::Create(_)) {
+                                        let _ = tx.send(());
+                                    }
+                                }).ok()?;
+                                let _ = watcher.watch(&watch_dir, notify::RecursiveMode::NonRecursive);
+                                (watcher, rx)
+                            }
+                        };
+                        rx.recv().await?;
+                        Some((Message::CatalogFileChanged, Some((watcher, rx))))
+                    }
+                })
+            }));
+        }
         #[cfg(target_os = "android")]
-        let subscriptions = {
-            let mut subscriptions = subscriptions;
-            subscriptions.push(
-                iced::time::every(Duration::from_millis(400)).map(|_| Message::AndroidInsetsTick),
-            );
+        {
             subscriptions.push(iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                     key: iced::keyboard::Key::Named(iced::keyboard::key::Named::BrowserBack),
                     repeat: false,
                     ..
                 }) => Some(Message::AndroidBack),
+                iced::Event::Window(
+                    iced::window::Event::Resized(_)
+                    | iced::window::Event::Focused
+                    | iced::window::Event::Unfocused,
+                )
+                | iced::Event::Keyboard(_) => Some(Message::AndroidInsetsTick),
                 _ => None,
             }));
-            subscriptions
-        };
+        }
         iced::Subscription::batch(subscriptions)
     })
     .window_size(iced::Size::new(1024.0, 720.0));
     #[cfg(target_os = "android")]
     let app = {
         let mut app = app.default_font(iced::Font::with_name("Roboto"));
+        let mut loaded = std::collections::BTreeSet::new();
         for path in [
             "/system/fonts/Roboto-Regular.ttf",
+            "/system/fonts/Roboto-Bold.ttf",
             "/system/fonts/NotoSansCJK-Regular.ttc",
+            "/system/fonts/NotoSansSC-Regular.otf",
+            "/system/fonts/NotoSerifCJK-Regular.ttc",
+            "/system/fonts/DroidSansFallback.ttf",
         ] {
-            if let Ok(bytes) = std::fs::read(path) {
+            if loaded.insert(path.to_owned())
+                && let Ok(bytes) = std::fs::read(path)
+            {
                 app = app.font(bytes);
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir("/system/fonts") {
+            let mut extra = 0usize;
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if (name.contains("CJK") || name.contains("SC.") || name.contains("Hans"))
+                    && loaded.insert(entry.path().display().to_string())
+                    && extra < 4
+                    && let Ok(bytes) = std::fs::read(entry.path())
+                {
+                    app = app.font(bytes);
+                    extra += 1;
+                }
             }
         }
         app
@@ -142,6 +211,15 @@ enum MobileModelField {
     Protocol,
     Endpoint,
     Documentation,
+    PriceInput,
+    PriceCached,
+    PriceOutput,
+    PriceImage,
+    PriceRequest,
+    PricePage,
+    Price10kChars,
+    PriceMinute,
+    PriceStandby,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,7 +442,10 @@ struct Chat {
     server_mode: server_connection::Mode,
     server_port: String,
     server_ca_path: String,
+    server_piv_cert: String,
+    server_piv_key: String,
     server_config_path: Option<PathBuf>,
+    byok_spent_microusd: i64,
     gateway_model: Option<chat_client::GatewayModel>,
     gateway_usages: Vec<chat_client::GatewayUsage>,
     gateway_usage: String,
@@ -423,6 +504,9 @@ struct Chat {
     speech_task: Option<SpeechTask>,
     markdown_cache: HashMap<Uuid, (String, Vec<markdown::Item>)>,
     math_cache: HashMap<Uuid, native_math::Document>,
+    rich_md_cache: HashMap<Uuid, markdown_view::RenderedDoc>,
+    md_expanded: std::collections::BTreeSet<String>,
+    md_tabs: std::collections::BTreeMap<String, usize>,
     cursor: ConversationCursor,
     editing: Option<Uuid>,
     saved_draft: String,
@@ -639,6 +723,9 @@ impl Default for Chat {
             speech_task: None,
             markdown_cache: HashMap::new(),
             math_cache: HashMap::new(),
+            rich_md_cache: HashMap::new(),
+            md_expanded: std::collections::BTreeSet::new(),
+            md_tabs: std::collections::BTreeMap::new(),
             cursor,
             editing: None,
             saved_draft: String::new(),
@@ -663,7 +750,10 @@ impl Default for Chat {
             server_mode: server_config.mode,
             server_port: server_config.port.to_string(),
             server_ca_path: server_config.ca_der_path,
+            server_piv_cert: server_config.piv_cert_pem_path,
+            server_piv_key: server_config.piv_key_pem_path,
             server_config_path,
+            byok_spent_microusd: 0,
             registration_open: false,
             sync_invite: Zeroizing::new(String::new()),
             enrollment: None,
@@ -798,11 +888,25 @@ enum Message {
     CatalogApply,
     CatalogSave,
     CatalogReload,
+    CatalogFileChanged,
     ConnectionChanged(ConnectionChoice),
     ServerMode(server_connection::Mode),
     ServerPort(String),
     ServerCaPath(String),
+    ServerPivCert(String),
+    ServerPivKey(String),
     ServerConfigSave,
+    PivLogin,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    Fido2Login,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    Fido2Enroll,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    Fido2Enrolled(Result<Uuid, String>),
+    CopyCode(String),
+    MarkdownToggleDetail(String),
+    MarkdownSelectTab(String, usize),
+    SpendLoaded(i64),
     GatewayRefresh,
     AcknowledgeUncertain,
     GatewayLoaded(Result<Vec<chat_client::GatewayUsage>, String>),
@@ -1443,12 +1547,23 @@ fn refresh_markdown_cache(chat: &mut Chat) {
         .collect::<std::collections::HashSet<_>>();
     chat.markdown_cache.retain(|id, _| ids.contains(id));
     chat.math_cache.retain(|id, _| ids.contains(id));
+    chat.rich_md_cache.retain(|id, _| ids.contains(id));
     for message in branch {
         let source = text_content(message);
         let changed = chat
             .markdown_cache
             .get(&message.id)
             .is_none_or(|(old, _)| old != &source);
+        let size_changed = chat
+            .rich_md_cache
+            .get(&message.id)
+            .is_none_or(|doc| doc.font_size != chat.font_size || doc.source != source);
+        if size_changed {
+            chat.rich_md_cache.insert(
+                message.id,
+                markdown_view::RenderedDoc::parse(source.clone(), chat.font_size),
+            );
+        }
         let math_changed = changed
             || chat
                 .math_cache
@@ -1760,6 +1875,15 @@ fn update_inner(chat: &mut Chat, message: Message) -> Task<Message> {
                 MobileModelField::Protocol => form.protocol = value,
                 MobileModelField::Endpoint => form.endpoint = value,
                 MobileModelField::Documentation => form.documentation = value,
+                MobileModelField::PriceInput => form.price_input = value,
+                MobileModelField::PriceCached => form.price_cached = value,
+                MobileModelField::PriceOutput => form.price_output = value,
+                MobileModelField::PriceImage => form.price_image = value,
+                MobileModelField::PriceRequest => form.price_request = value,
+                MobileModelField::PricePage => form.price_page = value,
+                MobileModelField::Price10kChars => form.price_10k_chars = value,
+                MobileModelField::PriceMinute => form.price_minute = value,
+                MobileModelField::PriceStandby => form.price_standby = value,
             }
         }
         Message::MobileModelTool(value) if !chat.pending => chat.mobile_model_form.tool = value,
@@ -2131,6 +2255,37 @@ fn update_inner(chat: &mut Chat, message: Message) -> Task<Message> {
         Message::ServerCaPath(value) if !chat.pending && value.len() <= 2048 => {
             chat.server_ca_path = value
         }
+        Message::ServerPivCert(value) if !chat.pending && value.len() <= 2048 => {
+            chat.server_piv_cert = value
+        }
+        Message::ServerPivKey(value) if !chat.pending && value.len() <= 2048 => {
+            chat.server_piv_key = value
+        }
+        Message::CatalogFileChanged => {
+            if !chat.pending
+                && let Some(path) = chat.catalog_path.clone()
+                && let Ok(input) = read_catalog(&path)
+                && let Ok(catalog) = parse_catalog(&input)
+            {
+                apply_catalog(chat, catalog);
+                chat.catalog_disk_source = Some((path, input.clone()));
+                chat.catalog_editor = text_editor::Content::with_text(&input);
+                chat.status = "检测到配置文件变更并已热重载 / Hot-reloaded catalog from file".into();
+            }
+        }
+        Message::SpendLoaded(spent) => chat.byok_spent_microusd = spent,
+        Message::CopyCode(code) => {
+            chat.status = "已复制代码 / Code copied".into();
+            return iced::clipboard::write(code);
+        }
+        Message::MarkdownToggleDetail(key) => {
+            if !chat.md_expanded.remove(&key) {
+                chat.md_expanded.insert(key);
+            }
+        }
+        Message::MarkdownSelectTab(key, idx) => {
+            chat.md_tabs.insert(key, idx);
+        }
         Message::ServerConfigSave if !chat.pending => {
             let result = chat
                 .server_port
@@ -2141,6 +2296,8 @@ fn update_inner(chat: &mut Chat, message: Message) -> Task<Message> {
                         mode: chat.server_mode,
                         port,
                         ca_der_path: chat.server_ca_path.clone(),
+                        piv_cert_pem_path: chat.server_piv_cert.clone(),
+                        piv_key_pem_path: chat.server_piv_key.clone(),
                     };
                     config.save(
                         chat.server_config_path
@@ -2150,10 +2307,70 @@ fn update_inner(chat: &mut Chat, message: Message) -> Task<Message> {
                 });
             chat.status = match result {
                 Ok(()) => {
-                    "已保存连接配置；重启应用后生效 / Connection settings saved; restart to apply"
+                    "已保存并应用服务器连接配置 / Connection settings saved and applied"
                         .into()
                 }
                 Err(error) => format!("连接配置未保存 / Connection settings not saved: {error}"),
+            };
+        }
+        Message::PivLogin if !chat.pending && chat.sync_session.is_none() => {
+            let username = (!chat.sync_username.trim().is_empty()).then(|| chat.sync_username.clone());
+            chat.pending = true;
+            return Task::perform(
+                async move {
+                    let client = server_connection::client().map_err(str::to_owned)?;
+                    client.login_piv(username.as_deref(), None).await
+                },
+                Message::SyncLoggedIn,
+            );
+        }
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        Message::Fido2Login if !chat.pending => {
+            if let Some(challenge) = chat.sync_challenge.take() {
+                chat.pending = true;
+                return Task::perform(
+                    async move {
+                        let client = server_connection::client().map_err(str::to_owned)?;
+                        let (options, ceremony) = client.passkey_login_start(&challenge).await?;
+                        let cred = tokio::task::spawn_blocking(move || {
+                            fido2::get_assertion(&options, "https://chat.apich.org")
+                        })
+                        .await
+                        .map_err(|_| "FIDO2 task failed".to_owned())??;
+                        client.passkey_login_finish(&challenge, &ceremony, cred, None).await
+                    },
+                    Message::SyncLoggedIn,
+                );
+            } else {
+                chat.status = "请先验证用户名和密码 / Verify username and password first".into();
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        Message::Fido2Enroll if !chat.pending => {
+            if let Some(session) = chat.sync_session.clone() {
+                let code = std::mem::replace(&mut chat.sync_code, Zeroizing::new(String::new()));
+                chat.pending = true;
+                return Task::perform(
+                    async move {
+                        let client = server_connection::client().map_err(str::to_owned)?;
+                        let (options, ceremony) = client.passkey_registration_start(&session.token, &code).await?;
+                        let cred = tokio::task::spawn_blocking(move || {
+                            fido2::create_credential(&options, "https://chat.apich.org")
+                        })
+                        .await
+                        .map_err(|_| "FIDO2 task failed".to_owned())??;
+                        client.passkey_registration_finish(&session.token, &ceremony, cred, "Desktop FIDO2").await
+                    },
+                    Message::Fido2Enrolled,
+                );
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        Message::Fido2Enrolled(res) => {
+            chat.pending = false;
+            chat.status = match res {
+                Ok(id) => format!("Passkey 已绑定 / Passkey enrolled: {id}"),
+                Err(e) => format!("Passkey 绑定失败 / Passkey enrollment failed: {e}"),
             };
         }
         Message::ConnectionChanged(connection) if !chat.pending && chat.editing.is_none() => {
@@ -4612,6 +4829,12 @@ fn security_event_label(kind: &chat_client::SecurityEventKind, zh: bool) -> &'st
         (PasskeyRevoked, false) => "Passkey revoked",
         (PasskeyRestored, true) => "Passkey 已恢复",
         (PasskeyRestored, false) => "Passkey restored",
+        (PivAdded, true) => "PIV 证书已添加",
+        (PivAdded, false) => "PIV certificate added",
+        (PivRevoked, true) => "PIV 证书已撤销",
+        (PivRevoked, false) => "PIV certificate revoked",
+        (PivRestored, true) => "PIV 证书已恢复",
+        (PivRestored, false) => "PIV certificate restored",
         (SessionStarted, true) => "会话已创建",
         (SessionStarted, false) => "Session started",
         (SessionRevoked, true) => "会话已撤销",
@@ -5689,6 +5912,12 @@ fn view(chat: &Chat) -> Element<'_, Message> {
         })
         .size(20),
         iced::widget::Space::new().width(Length::Fill),
+        container(text(format!(
+            "${:.4}",
+            chat.byok_spent_microusd as f64 / 1_000_000.0
+        )).size(12))
+        .padding([4, 10])
+        .style(container::bordered_box),
         button(if zh { "EN" } else { "中文" }).on_press(Message::ToggleLanguage),
     ]
     .spacing(12)
@@ -5727,21 +5956,23 @@ fn view(chat: &Chat) -> Element<'_, Message> {
                     .map(|skill| format!("Skill: {}", skill.name))
                     .unwrap_or_default();
                 let body: Element<'_, Message> =
-                    if let Some(document) = chat.math_cache.get(&message.id) {
+                    if let Some(doc) = chat.rich_md_cache.get(&message.id) {
+                        markdown_view::view(
+                            doc,
+                            message.id.to_string(),
+                            &chat.md_expanded,
+                            &chat.md_tabs,
+                            Message::MarkdownLink,
+                            Message::CopyCode,
+                            Message::MarkdownToggleDetail,
+                            Message::MarkdownSelectTab,
+                        )
+                    } else if let Some(document) = chat.math_cache.get(&message.id) {
                         native_math::view(
                             document,
                             chat.theme.iced_theme(chat.system_theme),
                             Message::MarkdownLink,
                         )
-                    } else if let Some((_, items)) = chat.markdown_cache.get(&message.id) {
-                        markdown::view(
-                            items,
-                            markdown::Settings::with_text_size(
-                                chat.font_size as f32,
-                                chat.theme.iced_theme(chat.system_theme),
-                            ),
-                        )
-                        .map(Message::MarkdownLink)
                     } else {
                         text(text_content(message))
                             .size(u32::from(chat.font_size))
@@ -7312,12 +7543,21 @@ fn view(chat: &Chat) -> Element<'_, Message> {
             SettingsTab::Account => column![
                 text(if zh { "服务器与账户" } else { "Server & account" }).size(18),
                 gateway,
-                text(if zh { "服务器连接设置保存后需重启；明文 HTTP 仅用于本机测试。" } else { "Restart after saving server connection settings. Plain HTTP is for local testing only." }).size(12),
-                text(if server_connection::client().is_err() { if zh { "当前启动配置无效，服务器连接不可用；修复并重启。" } else { "Startup connection configuration is invalid; fix it and restart." } } else { "" }).size(12),
+                text(if zh { "服务器连接设置保存后立即热生效；支持系统根证书验证与 PIV 客户端 mTLS 证书。" } else { "Server connection settings apply immediately on save; supports system roots and PIV client mTLS." }).size(12),
+                text(if server_connection::client().is_err() { if zh { "当前服务器连接配置无效。" } else { "Current server configuration is invalid." } } else { "" }).size(12),
                 row![pick_list(server_connection::Mode::ALL, Some(chat.server_mode), Message::ServerMode),
                     text_input(if zh { "端口" } else { "Port" }, &chat.server_port).on_input(Message::ServerPort).width(90),
-                    text_input(if zh { "受信任 CA 的 DER 绝对路径" } else { "Absolute path to trusted CA (DER)" }, &chat.server_ca_path).on_input(Message::ServerCaPath),
-                    button(if zh { "保存连接设置" } else { "Save connection settings" }).on_press_maybe((!chat.pending).then_some(Message::ServerConfigSave))].spacing(8),
+                    text_input(if zh { "CA DER 路径（H3Remote 可留空）" } else { "Trusted CA DER path (optional for H3Remote)" }, &chat.server_ca_path).on_input(Message::ServerCaPath),
+                    button(if zh { "保存并应用" } else { "Save & apply" }).on_press_maybe((!chat.pending).then_some(Message::ServerConfigSave))].spacing(8),
+                row![
+                    text_input(if zh { "PIV 证书 PEM 路径（可选）" } else { "PIV cert PEM path (optional)" }, &chat.server_piv_cert).on_input(Message::ServerPivCert),
+                    text_input(if zh { "PIV 私钥 PEM 路径（可选）" } else { "PIV key PEM path (optional)" }, &chat.server_piv_key).on_input(Message::ServerPivKey),
+                    button(if zh { "PIV 证书登录" } else { "Sign in (PIV)" }).on_press_maybe((!chat.pending && chat.sync_session.is_none()).then_some(Message::PivLogin)),
+                ].spacing(8),
+                row![
+                    button(if zh { "FIDO2 密钥登录" } else { "Sign in (FIDO2)" }).on_press_maybe((!chat.pending && chat.sync_challenge.is_some()).then_some(Message::Fido2Login)),
+                    button(if zh { "绑定 FIDO2 密钥（需上方 TOTP）" } else { "Enroll FIDO2 key (use TOTP above)" }).on_press_maybe((!chat.pending && chat.sync_session.is_some()).then_some(Message::Fido2Enroll)),
+                ].spacing(8),
                 sync_login,
                 registration,
                 sync_history,
@@ -7451,21 +7691,23 @@ fn view(chat: &Chat) -> Element<'_, Message> {
                     "Assistant"
                 };
                 let body: Element<'_, Message> =
-                    if let Some(document) = chat.math_cache.get(&message.id) {
+                    if let Some(doc) = chat.rich_md_cache.get(&message.id) {
+                        markdown_view::view(
+                            doc,
+                            message.id.to_string(),
+                            &chat.md_expanded,
+                            &chat.md_tabs,
+                            Message::MarkdownLink,
+                            Message::CopyCode,
+                            Message::MarkdownToggleDetail,
+                            Message::MarkdownSelectTab,
+                        )
+                    } else if let Some(document) = chat.math_cache.get(&message.id) {
                         native_math::view(
                             document,
                             chat.theme.iced_theme(chat.system_theme),
                             Message::MarkdownLink,
                         )
-                    } else if let Some((_, items)) = chat.markdown_cache.get(&message.id) {
-                        markdown::view(
-                            items,
-                            markdown::Settings::with_text_size(
-                                chat.font_size as f32,
-                                chat.theme.iced_theme(chat.system_theme),
-                            ),
-                        )
-                        .map(Message::MarkdownLink)
                     } else {
                         text(text_content(message))
                             .size(u32::from(chat.font_size))
@@ -7528,7 +7770,8 @@ fn view(chat: &Chat) -> Element<'_, Message> {
                 content = content.push(actions);
                 let bubble = container(content)
                     .padding(14)
-                    .width(Length::FillPortion(5))
+                    .max_width(820)
+                    .width(Length::Fill)
                     .style(move |theme: &iced::Theme| {
                         let mut style = container::rounded_box(theme);
                         if message.role == Role::User {
@@ -7541,7 +7784,7 @@ fn view(chat: &Chat) -> Element<'_, Message> {
                         style.border.radius = 18.0.into();
                         style
                     });
-                let spacer = iced::widget::Space::new().width(Length::FillPortion(1));
+                let spacer = iced::widget::Space::new().width(Length::Fixed(if message.role == Role::User { 48.0 } else { 0.0 }));
                 messages = messages.push(
                     if message.role == Role::User {
                         row![spacer, bubble]
@@ -7879,6 +8122,15 @@ fn model_catalog_controls(chat: &Chat) -> Element<'_, Message> {
             &form.documentation,
             MobileModelField::Documentation,
         ),
+        (if zh { "输入定价 $/1M" } else { "Price input $/1M" }, &form.price_input, MobileModelField::PriceInput),
+        (if zh { "缓存输入 $/1M" } else { "Price cached $/1M" }, &form.price_cached, MobileModelField::PriceCached),
+        (if zh { "输出定价 $/1M" } else { "Price output $/1M" }, &form.price_output, MobileModelField::PriceOutput),
+        (if zh { "每张图片 $" } else { "Price per image $" }, &form.price_image, MobileModelField::PriceImage),
+        (if zh { "每次请求 $" } else { "Price per req $" }, &form.price_request, MobileModelField::PriceRequest),
+        (if zh { "每页 $" } else { "Price per page $" }, &form.price_page, MobileModelField::PricePage),
+        (if zh { "每万字符 $" } else { "Price /10k chars $" }, &form.price_10k_chars, MobileModelField::Price10kChars),
+        (if zh { "每分钟 $" } else { "Price per min $" }, &form.price_minute, MobileModelField::PriceMinute),
+        (if zh { "待机每分钟 $" } else { "Standby $/min" }, &form.price_standby, MobileModelField::PriceStandby),
     ] {
         content = content.push(text(label).size(12));
         content = content.push(
@@ -10117,6 +10369,7 @@ mod markdown_tests {
             refusal: None,
             incomplete: false,
             reserved_microusd: 100,
+            actual_microusd: None,
         };
         let _ = update(
             &mut chat,
@@ -10596,6 +10849,7 @@ mod markdown_tests {
             server_config_path: Some(path.clone()),
             ..Chat::default()
         };
+        let _ = update(&mut chat, Message::ServerMode(server_connection::Mode::Http));
         let _ = update(&mut chat, Message::ServerPort("4321".into()));
         let _ = update(&mut chat, Message::ServerConfigSave);
         let saved = server_connection::Config::load(&path).unwrap();

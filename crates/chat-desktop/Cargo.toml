@@ -8,8 +8,9 @@ publish = false
 chat-client = { path = "../chat-client" }
 chat-local = { path = "../chat-local" }
 chat-core = { path = "../chat-core" }
+chat-markdown = { path = "../chat-markdown" }
 chat-providers = { path = "../chat-providers" }
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "x11", "wayland", "markdown", "svg", "image-without-codecs"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "x11", "wayland", "markdown", "svg", "image-without-codecs", "canvas", "highlighter"] }
 iced_math = "0.5"
 pulldown-cmark = { version = "0.13", default-features = false }
 futures-util = "0.3"
@@ -24,6 +25,9 @@ zeroize = { version = "1", features = ["alloc"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 chat-byok-budget = { path = "../chat-byok-budget" }
+notify = "8"
+ciborium = "0.2"
+base64 = "0.22"
 rfd = "0.17.2"
 cpal = "0.18.2"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }

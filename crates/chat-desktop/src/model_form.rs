@@ -12,10 +12,34 @@ pub struct ModelForm {
     pub protocol: String,
     pub endpoint: String,
     pub documentation: String,
+    pub price_input: String,
+    pub price_cached: String,
+    pub price_output: String,
+    pub price_image: String,
+    pub price_request: String,
+    pub price_page: String,
+    pub price_10k_chars: String,
+    pub price_minute: String,
+    pub price_standby: String,
     pub tool: bool,
     pub capabilities: BTreeSet<Capability>,
     pub input: BTreeSet<Modality>,
     pub output: BTreeSet<Modality>,
+}
+
+fn fmt_price(v: f64) -> String {
+    if v == 0.0 { String::new() } else { format!("{v}") }
+}
+
+fn parse_price(s: &str) -> Result<f64, String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Ok(0.0);
+    }
+    t.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .ok_or_else(|| "Invalid non-negative pricing rate".into())
 }
 
 impl ModelForm {
@@ -30,6 +54,15 @@ impl ModelForm {
             protocol: model.protocol.clone(),
             endpoint: model.endpoint.clone().unwrap_or_default(),
             documentation: model.documentation.clone().unwrap_or_default(),
+            price_input: fmt_price(model.pricing.input_usd_per_1m),
+            price_cached: fmt_price(model.pricing.cached_input_usd_per_1m),
+            price_output: fmt_price(model.pricing.output_usd_per_1m),
+            price_image: fmt_price(model.pricing.per_image_usd),
+            price_request: fmt_price(model.pricing.per_request_usd),
+            price_page: fmt_price(model.pricing.per_page_usd),
+            price_10k_chars: fmt_price(model.pricing.per_10k_chars_usd),
+            price_minute: fmt_price(model.pricing.per_minute_usd),
+            price_standby: fmt_price(model.pricing.standby_per_minute_usd),
             tool: model.kind == ModelKind::Tool,
             capabilities: model.capabilities.clone(),
             input: model.input.clone(),
@@ -80,7 +113,17 @@ impl ModelForm {
                 capabilities: self.capabilities.clone(),
                 input: self.input.clone(),
                 output: self.output.clone(),
-                pricing: chat_core::Pricing::default(),
+                pricing: chat_core::Pricing {
+                    input_usd_per_1m: parse_price(&self.price_input)?,
+                    cached_input_usd_per_1m: parse_price(&self.price_cached)?,
+                    output_usd_per_1m: parse_price(&self.price_output)?,
+                    per_image_usd: parse_price(&self.price_image)?,
+                    per_request_usd: parse_price(&self.price_request)?,
+                    per_page_usd: parse_price(&self.price_page)?,
+                    per_10k_chars_usd: parse_price(&self.price_10k_chars)?,
+                    per_minute_usd: parse_price(&self.price_minute)?,
+                    standby_per_minute_usd: parse_price(&self.price_standby)?,
+                },
             },
         );
         candidate.validate()?;
