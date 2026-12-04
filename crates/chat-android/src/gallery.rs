@@ -61,25 +61,30 @@ fn allowed(app: AndroidApp, permissions: &[&str]) -> Result<bool, ()> {
     })
 }
 fn request(app: AndroidApp, permissions: &[&str]) -> Result<(), ()> {
-    crate::clipboard::with_android_app(app, |env, activity| {
-        let null = JObject::null();
-        let array = env.new_object_array(
-            permissions.len() as i32,
-            jni_str!("java/lang/String"),
-            &null,
-        )?;
-        for (i, p) in permissions.iter().enumerate() {
-            let value = env.new_string(*p)?;
-            array.set_element(env, i, &value)?;
-        }
-        env.call_method(
-            activity,
-            jni_str!("requestPermissions"),
-            jni_sig!("([Ljava/lang/String;I)V"),
-            &[JValue::Object(&array), JValue::Int(391)],
-        )?;
-        Ok(())
-    })
+    let owned: Vec<String> = permissions.iter().map(|s| (*s).to_owned()).collect();
+    let app_ui = app.clone();
+    app.run_on_java_main_thread(Box::new(move || {
+        let _ = crate::clipboard::with_android_app(app_ui, |env, activity| {
+            let null = JObject::null();
+            let array = env.new_object_array(
+                owned.len() as i32,
+                jni_str!("java/lang/String"),
+                &null,
+            )?;
+            for (i, p) in owned.iter().enumerate() {
+                let value = env.new_string(p)?;
+                array.set_element(env, i, &value)?;
+            }
+            env.call_method(
+                activity,
+                jni_str!("requestPermissions"),
+                jni_sig!("([Ljava/lang/String;I)V"),
+                &[JValue::Object(&array), JValue::Int(391)],
+            )?;
+            Ok(())
+        });
+    }));
+    Ok(())
 }
 /// Permission is requested only after the user opens the gallery. The NDK has
 /// no permission-result callback, so poll while the system dialog is open.
@@ -106,9 +111,12 @@ pub fn list(app: AndroidApp) -> Result<Vec<Item>, String> {
     crate::clipboard::with_android_app(app, |env, activity| {
         let uri_text = env.new_string("content://media/external/images/media")?;
         let uri = env.call_static_method(jni_str!("android/net/Uri"), jni_str!("parse"), jni_sig!("(Ljava/lang/String;)Landroid/net/Uri;"), &[JValue::Object(&uri_text)])?.l()?;
+        if uri.is_null() { return Ok(Vec::new()); }
         let resolver = env.call_method(activity, jni_str!("getContentResolver"), jni_sig!("()Landroid/content/ContentResolver;"), &[])?.l()?;
+        if resolver.is_null() { return Ok(Vec::new()); }
         let null = JObject::null(); let order = env.new_string("_id DESC")?;
         let cursor = env.call_method(&resolver, jni_str!("query"), jni_sig!("(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;"), &[JValue::Object(&uri), JValue::Object(&null), JValue::Object(&null), JValue::Object(&null), JValue::Object(&order)])?.l()?;
+        if cursor.is_null() { return Ok(Vec::new()); }
         let result = (|| -> jni::errors::Result<Vec<Item>> {
             let id_name = env.new_string("_id")?;
             let id_column = env.call_method(&cursor, jni_str!("getColumnIndexOrThrow"), jni_sig!("(Ljava/lang/String;)I"), &[JValue::Object(&id_name)])?.i()?;
@@ -141,6 +149,7 @@ pub fn read(app: AndroidApp, item: Item, max_bytes: usize) -> Result<(String, Ve
                 &[JValue::Object(&value)],
             )?
             .l()?;
+        if uri.is_null() { return Ok(None); }
         let resolver = env
             .call_method(
                 activity,
@@ -149,6 +158,7 @@ pub fn read(app: AndroidApp, item: Item, max_bytes: usize) -> Result<(String, Ve
                 &[],
             )?
             .l()?;
+        if resolver.is_null() { return Ok(None); }
         let stream = env
             .call_method(
                 &resolver,
@@ -157,6 +167,7 @@ pub fn read(app: AndroidApp, item: Item, max_bytes: usize) -> Result<(String, Ve
                 &[JValue::Object(&uri)],
             )?
             .l()?;
+        if stream.is_null() { return Ok(None); }
         let data = (|| -> jni::errors::Result<Option<Vec<u8>>> {
             let buffer = env.new_byte_array(16 * 1024)?;
             let mut chunk = [0i8; 16 * 1024];

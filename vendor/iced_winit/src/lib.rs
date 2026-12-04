@@ -241,6 +241,15 @@ where
             }
         }
 
+        #[cfg(target_os = "android")]
+        fn suspended(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
+            self.process_event(
+                event_loop,
+                Event::EventLoopAwakened(winit::event::Event::Suspended),
+            );
+            self.android_resumed = false;
+        }
+
         fn new_events(
             &mut self,
             event_loop: &winit::event_loop::ActiveEventLoop,
@@ -573,6 +582,8 @@ async fn run_instance<P>(
 
     let mut window_manager = WindowManager::new();
     let mut is_window_opening = !is_daemon;
+    #[cfg(target_os = "android")]
+    let mut android_suspended = false;
 
     let mut compositor = None;
     let mut events = Vec::new();
@@ -829,6 +840,10 @@ async fn run_instance<P>(
                         event: event::WindowEvent::RedrawRequested,
                         ..
                     } => {
+                        #[cfg(target_os = "android")]
+                        if android_suspended {
+                            continue;
+                        }
                         let Some(mut current_compositor) = compositor.as_mut()
                         else {
                             continue;
@@ -1325,6 +1340,25 @@ async fn run_instance<P>(
                             let _ = control_sender.start_send(
                                 Control::ChangeFlow(ControlFlow::Wait),
                             );
+                        }
+                    }
+                    #[cfg(target_os = "android")]
+                    event::Event::Suspended => {
+                        android_suspended = true;
+                    }
+                    #[cfg(target_os = "android")]
+                    event::Event::Resumed => {
+                        android_suspended = false;
+                        if let Some(current_compositor) = compositor.as_mut() {
+                            for (_id, window) in window_manager.iter_mut() {
+                                let physical_size = window.state.physical_size();
+                                window.surface = current_compositor.create_surface(
+                                    window.raw.clone(),
+                                    physical_size.width.max(1),
+                                    physical_size.height.max(1),
+                                );
+                                window.raw.request_redraw();
+                            }
                         }
                     }
                     _ => {}

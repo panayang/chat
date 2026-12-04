@@ -39,6 +39,9 @@ pub fn write(value: &str) -> Result<(), ()> {
                 &[JValue::Object(&service)],
             )?
             .l()?;
+        if manager.is_null() {
+            return Ok(());
+        }
         let label = env.new_string("Chat")?;
         let text = env.new_string(value)?;
         let clip = env
@@ -71,6 +74,9 @@ pub fn read() -> Result<String, ()> {
                 &[JValue::Object(&service)],
             )?
             .l()?;
+        if manager.is_null() {
+            return Ok(String::new());
+        }
         let clip = env
             .call_method(
                 &manager,
@@ -79,6 +85,9 @@ pub fn read() -> Result<String, ()> {
                 &[],
             )?
             .l()?;
+        if clip.is_null() {
+            return Ok(String::new());
+        }
         let item = env
             .call_method(
                 &clip,
@@ -87,6 +96,9 @@ pub fn read() -> Result<String, ()> {
                 &[JValue::Int(0)],
             )?
             .l()?;
+        if item.is_null() {
+            return Ok(String::new());
+        }
         let text = env
             .call_method(
                 &item,
@@ -95,6 +107,9 @@ pub fn read() -> Result<String, ()> {
                 &[],
             )?
             .l()?;
+        if text.is_null() {
+            return Ok(String::new());
+        }
         let value = env
             .call_method(
                 &text,
@@ -103,6 +118,9 @@ pub fn read() -> Result<String, ()> {
                 &[],
             )?
             .l()?;
+        if value.is_null() {
+            return Ok(String::new());
+        }
         let value = env.cast_local::<JString>(value)?;
         value.try_to_string(env)
     })
@@ -115,14 +133,21 @@ pub fn read_image(app: AndroidApp, max_bytes: usize) -> Result<Vec<u8>, String> 
     with_android_app(app, |env, activity| {
         let service = env.new_string("clipboard")?;
         let manager = env.call_method(activity, jni_str!("getSystemService"), jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"), &[JValue::Object(&service)])?.l()?;
+        if manager.is_null() { return Ok(None); }
         let clip = env.call_method(&manager, jni_str!("getPrimaryClip"), jni_sig!("()Landroid/content/ClipData;"), &[])?.l()?;
+        if clip.is_null() { return Ok(None); }
         let item = env.call_method(&clip, jni_str!("getItemAt"), jni_sig!("(I)Landroid/content/ClipData$Item;"), &[JValue::Int(0)])?.l()?;
+        if item.is_null() { return Ok(None); }
         let uri = env.call_method(&item, jni_str!("getUri"), jni_sig!("()Landroid/net/Uri;"), &[])?.l()?;
+        if uri.is_null() { return Ok(None); }
         let scheme = env.call_method(&uri, jni_str!("getScheme"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+        if scheme.is_null() { return Ok(None); }
         let scheme = env.cast_local::<JString>(scheme)?.try_to_string(env)?;
         if scheme != "content" { return Ok(None); }
         let resolver = env.call_method(activity, jni_str!("getContentResolver"), jni_sig!("()Landroid/content/ContentResolver;"), &[])?.l()?;
+        if resolver.is_null() { return Ok(None); }
         let stream = env.call_method(&resolver, jni_str!("openInputStream"), jni_sig!("(Landroid/net/Uri;)Ljava/io/InputStream;"), &[JValue::Object(&uri)])?.l()?;
+        if stream.is_null() { return Ok(None); }
         let data = (|| -> jni::errors::Result<Option<Vec<u8>>> {
             let buffer = env.new_byte_array(16 * 1024)?;
             let mut chunk = [0i8; 16 * 1024];

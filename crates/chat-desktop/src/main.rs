@@ -105,7 +105,7 @@ pub(crate) fn run_app() -> iced::Result {
     )
     .title("Chat")
     .theme(|chat: &Chat| chat.theme.iced_theme(chat.system_theme))
-    .subscription(|chat: &Chat| {
+    .subscription(|#[allow(unused_variables)] chat: &Chat| {
         #[allow(unused_mut)]
         let mut subscriptions = vec![
             iced::system::theme_changes().map(Message::SystemTheme),

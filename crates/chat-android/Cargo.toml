@@ -37,8 +37,9 @@ iced_winit = "0.14.1"
 chat-client = { path = "../chat-client" }
 chat-local = { path = "../chat-local" }
 chat-core = { path = "../chat-core" }
+chat-markdown = { path = "../chat-markdown" }
 chat-providers = { path = "../chat-providers" }
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "x11", "wayland", "markdown", "svg", "image-without-codecs"] }
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "x11", "wayland", "markdown", "svg", "image-without-codecs", "canvas", "highlighter"] }
 iced_math = "0.5"
 pulldown-cmark = { version = "0.13", default-features = false }
 futures-util = "0.3"

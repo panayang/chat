@@ -711,7 +711,6 @@ name = "chat-android"
 version = "0.1.0"
 dependencies = [
  "android-activity",
- "chat-byok-budget",
  "chat-client",
  "chat-core",
  "chat-local",
