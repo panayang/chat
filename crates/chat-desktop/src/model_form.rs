@@ -70,6 +70,7 @@ impl ModelForm {
                 model_id: self.model_id.trim().to_owned(),
                 protocol: self.protocol.trim().to_owned(),
                 endpoint: optional(&self.endpoint),
+                base_url: None,
                 documentation: optional(&self.documentation),
                 kind: if self.tool {
                     ModelKind::Tool
@@ -79,6 +80,7 @@ impl ModelForm {
                 capabilities: self.capabilities.clone(),
                 input: self.input.clone(),
                 output: self.output.clone(),
+                pricing: chat_core::Pricing::default(),
             },
         );
         candidate.validate()?;

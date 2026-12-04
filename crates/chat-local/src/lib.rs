@@ -1,16 +1,16 @@
-//! Encrypted local conversation and memory snapshots. Key management is the caller's duty.
-//! This is not yet a complete application storage system: attachment bytes,
-//! search indexes, key rotation, backups, rollback protection and sync are absent.
+//! Encrypted local conversation, attachment bundle, cursor, and memory storage.
 use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
     aead::{Aead, KeyInit, Payload},
 };
 use chat_core::{
     Storage,
-    conversation::{Conversation, MAX_IMPORT_BYTES},
+    conversation::Conversation,
+    cursor::ConversationCursor,
     memory::MemoryStore,
 };
 use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{Read, Write},
@@ -22,6 +22,34 @@ use zeroize::Zeroizing;
 const MAGIC: &[u8; 8] = b"CHATLOC1";
 const NONCE_SIZE: usize = 24;
 const TAG_SIZE: usize = 16;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalBundleMeta {
+    pub id: Uuid,
+    pub title: String,
+    pub updated_unix: i64,
+    pub storage: Storage,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct LocalBundleIndex {
+    entries: Vec<LocalBundleMeta>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct BundleEnvelope {
+    storage: Storage,
+    updated_unix: i64,
+    cursor: Option<ConversationCursor>,
+    bundle_bytes: Vec<u8>,
+}
+
+pub struct LoadedLocalBundle {
+    pub bundle: crate::bundle::Bundle,
+    pub cursor: ConversationCursor,
+    pub storage: Storage,
+    pub updated_unix: i64,
+}
 
 /// The directory must be private to the current user. The key must be generated
 /// securely and protected by a platform keystore; a password is not a key.
@@ -92,9 +120,104 @@ impl LocalStore {
     fn memory_path(&self, owner: Uuid) -> PathBuf {
         self.directory.join(format!("{owner}.memory"))
     }
+    fn bundle_path(&self, id: Uuid) -> PathBuf {
+        self.directory.join(format!("{id}.locbundle"))
+    }
+    fn index_path(&self) -> PathBuf {
+        self.directory.join("index.loc")
+    }
+
+    /// Persist a full conversation bundle (with attachments, cursor, and storage mode)
+    /// and update the encrypted local conversation index. Rejects Temporary mode.
+    pub fn save_bundle(
+        &self,
+        storage: Storage,
+        bundle: &crate::bundle::Bundle,
+        cursor: Option<&ConversationCursor>,
+        updated_unix: i64,
+    ) -> Result<(), String> {
+        if !storage.persists() {
+            return Err("temporary conversations cannot be saved to disk".into());
+        }
+        let conv = bundle.conversation();
+        let encoded = bundle.encode()?;
+        let envelope = BundleEnvelope {
+            storage,
+            updated_unix,
+            cursor: cursor.cloned(),
+            bundle_bytes: encoded.to_vec(),
+        };
+        let payload = Zeroizing::new(serde_json::to_vec(&envelope).map_err(|e| e.to_string())?);
+        self.save_blob(
+            &self.bundle_path(conv.id),
+            &bundle_aad(conv.id),
+            &payload,
+        )?;
+        let mut entries = self.list_bundles().unwrap_or_default();
+        entries.retain(|e| e.id != conv.id);
+        entries.push(LocalBundleMeta {
+            id: conv.id,
+            title: conv.title.clone(),
+            updated_unix,
+            storage,
+        });
+        entries.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix).then_with(|| a.id.cmp(&b.id)));
+        let idx_bytes = Zeroizing::new(
+            serde_json::to_vec(&LocalBundleIndex { entries }).map_err(|e| e.to_string())?,
+        );
+        self.save_blob(&self.index_path(), b"chat-bundle-index-v1", &idx_bytes)
+    }
+
+    pub fn load_bundle(&self, id: Uuid) -> Result<LoadedLocalBundle, String> {
+        let plaintext = self.load_blob(&self.bundle_path(id), &bundle_aad(id))?;
+        let envelope: BundleEnvelope =
+            serde_json::from_slice(&plaintext).map_err(|_| "invalid local bundle")?;
+        let bundle = crate::bundle::Bundle::decode(&envelope.bundle_bytes)?;
+        if bundle.conversation().id != id {
+            return Err("bundle id mismatch".into());
+        }
+        let mut cursor = envelope
+            .cursor
+            .unwrap_or_else(|| ConversationCursor::latest(bundle.conversation()));
+        cursor.normalize(bundle.conversation());
+        Ok(LoadedLocalBundle {
+            bundle,
+            cursor,
+            storage: envelope.storage,
+            updated_unix: envelope.updated_unix,
+        })
+    }
+
+    pub fn list_bundles(&self) -> Result<Vec<LocalBundleMeta>, String> {
+        let path = self.index_path();
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let plaintext = self.load_blob(&path, b"chat-bundle-index-v1")?;
+        let index: LocalBundleIndex =
+            serde_json::from_slice(&plaintext).map_err(|_| "invalid local bundle index")?;
+        Ok(index.entries)
+    }
+
+    pub fn delete_bundle(&self, id: Uuid) -> Result<(), String> {
+        let path = self.bundle_path(id);
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+        let mut entries = self.list_bundles().unwrap_or_default();
+        entries.retain(|e| e.id != id);
+        if self.directory.exists() {
+            let idx_bytes = Zeroizing::new(
+                serde_json::to_vec(&LocalBundleIndex { entries }).map_err(|e| e.to_string())?,
+            );
+            self.save_blob(&self.index_path(), b"chat-bundle-index-v1", &idx_bytes)?;
+        }
+        Ok(())
+    }
 
     fn save_blob(&self, path: &Path, aad: &[u8], plaintext: &[u8]) -> Result<(), String> {
-        if plaintext.len() > MAX_IMPORT_BYTES {
+        let max_plain = crate::bundle::MAX_BUNDLE_BYTES + 64 * 1024;
+        if plaintext.len() > max_plain {
             return Err("snapshot exceeds size limit".into());
         }
         let mut nonce = [0u8; NONCE_SIZE];
@@ -112,7 +235,7 @@ impl LocalStore {
                 },
             )
             .map_err(|_| "encryption failed")?;
-        fs::create_dir_all(&self.directory).map_err(|e| e.to_string())?;
+        ensure_private_dir(&self.directory)?;
         let mut file =
             tempfile::NamedTempFile::new_in(&self.directory).map_err(|e| e.to_string())?;
         file.write_all(MAGIC)
@@ -124,14 +247,15 @@ impl LocalStore {
         Ok(())
     }
     fn load_blob(&self, path: &Path, aad: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+        let max_plain = crate::bundle::MAX_BUNDLE_BYTES + 64 * 1024;
         let file = fs::File::open(path).map_err(|e| e.to_string())?;
         let mut bytes = Vec::new();
-        file.take((MAX_IMPORT_BYTES + MAGIC.len() + NONCE_SIZE + TAG_SIZE + 1) as u64)
+        file.take((max_plain + MAGIC.len() + NONCE_SIZE + TAG_SIZE + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
         let header = MAGIC.len() + NONCE_SIZE;
         if bytes.len() < header + TAG_SIZE
-            || bytes.len() > MAX_IMPORT_BYTES + header + TAG_SIZE
+            || bytes.len() > max_plain + header + TAG_SIZE
             || &bytes[..MAGIC.len()] != MAGIC
         {
             return Err("invalid local snapshot".into());
@@ -163,6 +287,34 @@ fn memory_aad(owner: Uuid) -> Vec<u8> {
     let mut aad = b"chat-memory-v1:".to_vec();
     aad.extend_from_slice(owner.as_bytes());
     aad
+}
+
+fn bundle_aad(id: Uuid) -> Vec<u8> {
+    let mut aad = b"chat-bundle-v1:".to_vec();
+    aad.extend_from_slice(id.as_bytes());
+    aad
+}
+
+fn ensure_private_dir(path: &Path) -> Result<(), String> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.is_dir()
+            && (meta.permissions().mode() & 0o077 != 0)
+        {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -255,6 +407,54 @@ mod tests {
         fs::write(store.path(conversation.id), corrupted).unwrap();
         assert!(store.load(conversation.id).is_err());
         store.delete(conversation.id).unwrap();
+    }
+
+    #[test]
+    fn bundle_store_persists_attachments_cursor_and_index_securely() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(dir.path(), [9; 32]);
+        let img_id = Uuid::new_v4();
+        let mut tree = Conversation::new("With image");
+        let u = tree
+            .append(
+                None,
+                Role::User,
+                vec![
+                    Content::Text { text: "see img".into() },
+                    Content::Attachment {
+                        id: img_id,
+                        media_type: "image/png".into(),
+                        name: "pic.png".into(),
+                    },
+                ],
+                MemoryPolicy { read: false, write: false },
+            )
+            .unwrap();
+        let a = tree
+            .append(
+                Some(u),
+                Role::Assistant,
+                vec![Content::Text { text: "nice".into() }],
+                MemoryPolicy { read: false, write: false },
+            )
+            .unwrap();
+        let mut cursor = ConversationCursor::new(&tree);
+        cursor.focus(&tree, a).unwrap();
+        let bundle = crate::bundle::Bundle::new(
+            tree.clone(),
+            [(img_id, vec![1, 2, 3, 4])].into_iter().collect(),
+        )
+        .unwrap();
+        assert!(store.save_bundle(Storage::Temporary, &bundle, Some(&cursor), 100).is_err());
+        store.save_bundle(Storage::Local, &bundle, Some(&cursor), 100).unwrap();
+        let list = store.list_bundles().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "With image");
+        let loaded = store.load_bundle(tree.id).unwrap();
+        assert_eq!(loaded.cursor.leaf(), Some(a));
+        assert_eq!(loaded.bundle.attachment(img_id), Some(&[1, 2, 3, 4][..]));
+        store.delete_bundle(tree.id).unwrap();
+        assert!(store.list_bundles().unwrap().is_empty());
     }
 }
 

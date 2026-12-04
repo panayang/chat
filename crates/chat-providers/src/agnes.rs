@@ -230,11 +230,13 @@ mod tests {
             model_id: "agnes-3.0-flash".into(),
             kind: ModelKind::Model,
             endpoint: None,
+            base_url: None,
             documentation: None,
             protocol: "agnes_chat_completions".into(),
             capabilities: BTreeSet::from([Capability::Chat]),
             input: BTreeSet::from([Modality::Text, Modality::Image]),
             output: BTreeSet::from([Modality::Text]),
+            pricing: Default::default(),
         }
     }
     fn tree() -> (Conversation, Uuid) {

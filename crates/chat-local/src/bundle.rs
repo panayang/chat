@@ -1,13 +1,14 @@
 //! Complete bounded conversation snapshots with separately referenced bytes.
 //! Serialization is used inside the authenticated password-encrypted archive.
-use chat_core::conversation::{Conversation, MAX_IMPORT_BYTES};
+use chat_core::conversation::Conversation;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const MAGIC: &[u8; 8] = b"CHATBL01";
 const MAX_ATTACHMENTS: usize = 10_000;
-pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_BUNDLE_BYTES: usize = 48 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Bundle {
@@ -40,8 +41,12 @@ impl Bundle {
         self.attachments.get(&id).map(|data| data.as_slice())
     }
     fn validate(&self) -> Result<(), String> {
+        let _ = self.validate_with_json()?;
+        Ok(())
+    }
+    fn validate_with_json(&self) -> Result<Zeroizing<String>, String> {
         // Validate the tree and size bound before processing any references.
-        let _ = Zeroizing::new(self.conversation.to_json()?);
+        let json = Zeroizing::new(self.conversation.to_json()?);
         let mut references = BTreeMap::new();
         for (id, media_type, name) in self.conversation.attachments() {
             if let Some((old_type, old_name)) = references.insert(id, (media_type, name))
@@ -69,12 +74,11 @@ impl Bundle {
                 return Err("attachments too large".into());
             }
         }
-        Ok(())
+        Ok(json)
     }
     /// Encodes a plaintext bundle; callers must protect or clearly label it.
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, String> {
-        self.validate()?;
-        let json = Zeroizing::new(self.conversation.to_json()?);
+        let json = self.validate_with_json()?;
         let mut total = MAGIC.len() + 4 + json.len() + 4;
         for data in self.attachments.values() {
             total = total
@@ -82,7 +86,7 @@ impl Bundle {
                 .and_then(|n| n.checked_add(data.len()))
                 .ok_or("snapshot too large")?;
         }
-        if total > MAX_IMPORT_BYTES {
+        if total > MAX_BUNDLE_BYTES {
             return Err("snapshot exceeds size limit".into());
         }
         let mut out = Zeroizing::new(Vec::with_capacity(total));
@@ -99,7 +103,7 @@ impl Bundle {
     }
     /// Validates and decodes a plaintext bundle from untrusted input.
     pub fn decode(data: &[u8]) -> Result<Self, String> {
-        if data.len() > MAX_IMPORT_BYTES {
+        if data.len() > MAX_BUNDLE_BYTES {
             return Err("snapshot exceeds size limit".into());
         }
         let mut input = data;

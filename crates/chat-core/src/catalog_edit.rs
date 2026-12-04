@@ -1,8 +1,8 @@
 //! Structured catalog edits that retain untouched TOML formatting.
-use crate::{Capability, Catalog, Modality, Model, ModelKind};
-use toml_edit::{Array, DocumentMut, InlineTable, Item, TableLike, Value, value};
+use crate::{Capability, Catalog, MAX_CATALOG_BYTES, Modality, Model, ModelKind, Pricing};
+use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value, value};
 
-const MAX_CATALOG: usize = 512 * 1024;
+const MAX_CATALOG: usize = MAX_CATALOG_BYTES;
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.trim() == id && !id.chars().any(char::is_control)
 }
@@ -39,60 +39,85 @@ fn array<'a>(values: impl Iterator<Item = &'a str>) -> Item {
     }
     value(Value::Array(result))
 }
+fn set_pricing(table: &mut dyn TableLike, pricing: &Pricing) {
+    if pricing.is_zero() {
+        table.remove("pricing");
+        return;
+    }
+    if !table.contains_key("pricing") || !table.get("pricing").is_some_and(Item::is_table_like) {
+        table.insert("pricing", Item::Table(Table::new()));
+    }
+    if let Some(sub) = table.get_mut("pricing").and_then(Item::as_table_like_mut) {
+        let fields = [
+            ("input_usd_per_1m", pricing.input_usd_per_1m),
+            ("cached_input_usd_per_1m", pricing.cached_input_usd_per_1m),
+            ("output_usd_per_1m", pricing.output_usd_per_1m),
+            ("per_image_usd", pricing.per_image_usd),
+            ("per_request_usd", pricing.per_request_usd),
+            ("per_page_usd", pricing.per_page_usd),
+            ("per_10k_chars_usd", pricing.per_10k_chars_usd),
+            ("per_minute_usd", pricing.per_minute_usd),
+            ("standby_per_minute_usd", pricing.standby_per_minute_usd),
+        ];
+        for (key, val) in fields {
+            if val == 0.0 {
+                sub.remove(key);
+            } else {
+                set(sub, key, value(val));
+            }
+        }
+    }
+}
 fn update_document(
     source: &str,
     section: &str,
     id: &str,
-    edit: impl FnOnce(&mut dyn TableLike) -> Result<(), ()>,
-) -> Result<String, ()> {
-    if source.len() > MAX_CATALOG || !valid_id(id) || Catalog::from_toml(source).is_err() {
-        return Err(());
+    edit: impl FnOnce(&mut dyn TableLike) -> Result<(), EditError>,
+) -> Result<String, EditError> {
+    if source.len() > MAX_CATALOG {
+        return Err(EditError("Catalog exceeds 512 KiB".into()));
     }
-    let mut doc = source.parse::<DocumentMut>().map_err(|_| ())?;
+    if !valid_id(id) {
+        return Err(EditError("Invalid identifier".into()));
+    }
+    Catalog::from_toml(source).map_err(EditError)?;
+    let mut doc = source
+        .parse::<DocumentMut>()
+        .map_err(|e| EditError(e.to_string()))?;
+    if !doc.contains_key(section) {
+        doc.insert(section, Item::Table(Table::new()));
+    }
     let parent = doc
         .get_mut(section)
         .and_then(Item::as_table_like_mut)
-        .ok_or(())?;
+        .ok_or_else(|| EditError(format!("Section [{section}] is not a table")))?;
     if !parent.contains_key(id) {
-        parent.insert(id, Item::Value(Value::InlineTable(InlineTable::new())));
+        let mut entry = Table::new();
+        entry.set_implicit(false);
+        parent.insert(id, Item::Table(entry));
     }
     edit(
         parent
             .get_mut(id)
             .and_then(Item::as_table_like_mut)
-            .ok_or(())?,
+            .ok_or_else(|| EditError(format!("Entry {id:?} is not a table")))?,
     )?;
     let result = doc.to_string();
-    if result.len() > MAX_CATALOG || Catalog::from_toml(&result).is_err() {
-        return Err(());
+    if result.len() > MAX_CATALOG {
+        return Err(EditError("Updated catalog exceeds 512 KiB".into()));
     }
+    Catalog::from_toml(&result).map_err(EditError)?;
     Ok(result)
 }
-fn update_model_inner(source: &str, id: &str, model: &Model) -> Result<String, ()> {
-    let fields = [
-        &model.name,
-        &model.provider,
-        &model.protocol,
-        &model.model_id,
-    ];
-    if fields
-        .iter()
-        .any(|v| v.len() > 512 || v.chars().any(char::is_control))
-        || model
-            .endpoint
-            .as_ref()
-            .is_some_and(|v| v.len() > 2048 || v.chars().any(char::is_control))
-        || model
-            .documentation
-            .as_ref()
-            .is_some_and(|v| v.len() > 2048 || v.chars().any(char::is_control))
-    {
-        return Err(());
-    }
+fn update_model_inner(source: &str, id: &str, model: &Model) -> Result<String, EditError> {
     update_document(source, "models", id, |table| {
         set(table, "name", value(&model.name));
         set(table, "provider", value(&model.provider));
-        set(table, "model_id", value(&model.model_id));
+        if model.kind == ModelKind::Model || !model.model_id.trim().is_empty() {
+            set(table, "model_id", value(&model.model_id));
+        } else {
+            table.remove("model_id");
+        }
         set(
             table,
             "kind",
@@ -104,6 +129,7 @@ fn update_model_inner(source: &str, id: &str, model: &Model) -> Result<String, (
         set(table, "protocol", value(&model.protocol));
         for (key, optional) in [
             ("endpoint", &model.endpoint),
+            ("base_url", &model.base_url),
             ("documentation", &model.documentation),
         ] {
             if let Some(v) = optional {
@@ -133,6 +159,7 @@ fn update_model_inner(source: &str, id: &str, model: &Model) -> Result<String, (
         set(table, "capabilities", array(caps.into_iter()));
         set(table, "input", array(input.into_iter()));
         set(table, "output", array(output.into_iter()));
+        set_pricing(table, &model.pricing);
         Ok(())
     })
 }
@@ -141,9 +168,9 @@ fn update_route_inner(
     id: &str,
     capability: Capability,
     model: &str,
-) -> Result<String, ()> {
+) -> Result<String, EditError> {
     if !valid_id(model) {
-        return Err(());
+        return Err(EditError("Invalid target model id".into()));
     }
     update_document(source, "routes", id, |table| {
         set(table, "capability", value(capability_name(capability)));
@@ -151,31 +178,44 @@ fn update_route_inner(
         Ok(())
     })
 }
-fn remove_entry_inner(source: &str, section: &str, id: &str) -> Result<String, ()> {
-    if source.len() > MAX_CATALOG || !valid_id(id) || Catalog::from_toml(source).is_err() {
-        return Err(());
+fn remove_entry_inner(source: &str, section: &str, id: &str) -> Result<String, EditError> {
+    if source.len() > MAX_CATALOG {
+        return Err(EditError("Catalog exceeds 512 KiB".into()));
     }
-    let mut doc = source.parse::<DocumentMut>().map_err(|_| ())?;
+    if !valid_id(id) {
+        return Err(EditError("Invalid identifier".into()));
+    }
+    Catalog::from_toml(source).map_err(EditError)?;
+    let mut doc = source
+        .parse::<DocumentMut>()
+        .map_err(|e| EditError(e.to_string()))?;
     if doc
         .get_mut(section)
         .and_then(Item::as_table_like_mut)
         .and_then(|t| t.remove(id))
         .is_none()
     {
-        return Err(());
+        return Err(EditError(format!("Entry {id:?} not found in [{section}]")));
     }
     let result = doc.to_string();
-    if result.len() > MAX_CATALOG || Catalog::from_toml(&result).is_err() {
-        return Err(());
+    if result.len() > MAX_CATALOG {
+        return Err(EditError("Updated catalog exceeds 512 KiB".into()));
     }
+    Catalog::from_toml(&result).map_err(EditError)?;
     Ok(result)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EditError;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditError(pub String);
+impl std::fmt::Display for EditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for EditError {}
 
 pub fn update_model(source: &str, id: &str, model: &Model) -> Result<String, EditError> {
-    update_model_inner(source, id, model).map_err(|()| EditError)
+    update_model_inner(source, id, model)
 }
 pub fn update_route(
     source: &str,
@@ -183,13 +223,13 @@ pub fn update_route(
     capability: Capability,
     model: &str,
 ) -> Result<String, EditError> {
-    update_route_inner(source, id, capability, model).map_err(|()| EditError)
+    update_route_inner(source, id, capability, model)
 }
 pub fn remove_entry(source: &str, section: &str, id: &str) -> Result<String, EditError> {
     if !matches!(section, "models" | "routes") {
-        return Err(EditError);
+        return Err(EditError("Section must be models or routes".into()));
     }
-    remove_entry_inner(source, section, id).map_err(|()| EditError)
+    remove_entry_inner(source, section, id)
 }
 
 #[cfg(test)]

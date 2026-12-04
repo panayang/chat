@@ -41,6 +41,9 @@ impl SkillLibrary {
         *self = candidate;
         Ok(())
     }
+    pub fn remove(&mut self, name: &str) -> bool {
+        self.skills.remove(name).is_some()
+    }
     pub fn to_toml(&self) -> Result<String, String> {
         self.validate()?;
         toml::to_string_pretty(self).map_err(|e| e.to_string())
@@ -61,6 +64,32 @@ impl SkillLibrary {
             })
             .transpose()?;
         compose_instructions(language, prompt)
+    }
+    /// Compose multiple explicitly selected user-authored skills in order.
+    pub fn instructions_many(
+        &self,
+        language: AnswerLanguage,
+        selected: &[String],
+    ) -> Result<Option<String>, String> {
+        let mut prompts = Vec::with_capacity(selected.len());
+        for name in selected {
+            let prompt = self
+                .skills
+                .get(name.as_str())
+                .map(String::as_str)
+                .ok_or("selected skill not found")?;
+            prompts.push(prompt);
+        }
+        if prompts.is_empty() {
+            return compose_instructions(language, None);
+        }
+        let combined = prompts.join("\n\n---\n\n");
+        let mut parts = Vec::new();
+        if let Some(instruction) = language.instructions() {
+            parts.push(instruction.to_owned());
+        }
+        parts.push(format!("User-selected skill instructions:\n{combined}"));
+        Ok(Some(parts.join("\n\n")))
     }
 }
 

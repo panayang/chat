@@ -328,6 +328,39 @@ impl DreamLedger {
         Self::save(&mut tx, &owner, &schedule).await?;
         tx.commit().await.map_err(|_| Error::Database)
     }
+    pub async fn force_rebase_clock(&self, owner: Uuid, now: i64) -> Result<(), Error> {
+        let owner = Self::owner(owner)?;
+        let mut tx = self.writable().await?;
+        let mut schedule = Self::read(&mut tx, &owner)
+            .await?
+            .ok_or(Error::MissingSchedule)?;
+        schedule.force_rebase_clock(now)?;
+        Self::save(&mut tx, &owner, &schedule).await?;
+        tx.commit().await.map_err(|_| Error::Database)
+    }
+    pub async fn begin_manual_auto(&self, owner: Uuid, now: i64, estimated_microusd: i64) -> Result<DreamRun, Error> {
+        let key = Self::owner(owner)?;
+        let mut tx = self.writable().await?;
+        let mut schedule = match Self::read(&mut tx, &key).await? {
+            Some(s) => s,
+            None => {
+                let mut s = DreamSchedule::new(86_400, 300, now)?;
+                s.configure(true, 86_400, 300, now)?;
+                s
+            }
+        };
+        if !schedule.enabled() {
+            schedule.configure(true, schedule.interval_seconds(), schedule.retry_seconds(), now)?;
+        }
+        let run = schedule.begin_manual(now)?;
+        Self::save(&mut tx, &key, &schedule).await?;
+        tx.commit().await.map_err(|_| Error::Database)?;
+        if let Err(err) = self.ledger.precheck_auto(run.id, "memory_summary", estimated_microusd, now).await {
+            let _ = self.transition(owner, run.id, now, false).await;
+            return Err(err.into());
+        }
+        Ok(run)
+    }
 }
 
 #[cfg(test)]

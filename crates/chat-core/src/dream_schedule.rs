@@ -203,6 +203,29 @@ impl DreamSchedule {
         self.not_sent(id, now)
     }
 
+    /// Begin an immediate manual run when enabled and not already in-flight.
+    pub fn begin_manual(&mut self, now: i64) -> Result<DreamRun, ScheduleError> {
+        if now < 0 {
+            return Err(ScheduleError::InvalidTime);
+        }
+        if now < self.last_observed_unix {
+            return Err(ScheduleError::ClockBackwards);
+        }
+        if self.in_flight.is_some() {
+            return Err(ScheduleError::Busy);
+        }
+        if !self.enabled {
+            return Err(ScheduleError::NotDue);
+        }
+        let run = DreamRun {
+            id: Uuid::new_v4(),
+            started_unix: now,
+        };
+        self.in_flight = Some(run);
+        self.last_observed_unix = now;
+        Ok(run)
+    }
+
     /// Explicit clock correction; no in-flight job can be bypassed this way.
     /// Rebase restarts the full interval and should only be used after the
     /// system clock has been checked by the user or operator.
@@ -218,6 +241,26 @@ impl DreamSchedule {
         } else {
             None
         };
+        self.last_observed_unix = now;
+        self.last_success_unix = self.last_success_unix.filter(|time| *time <= now);
+        self.next_due_unix = next;
+        Ok(())
+    }
+
+    /// Recover from a backwards clock even while a run is still in-flight,
+    /// preserving the in-flight marker so reconciliation cannot be bypassed.
+    pub fn force_rebase_clock(&mut self, now: i64) -> Result<(), ScheduleError> {
+        if now < 0 {
+            return Err(ScheduleError::InvalidTime);
+        }
+        let next = if self.enabled {
+            Some(add_seconds(now, self.interval_seconds)?)
+        } else {
+            None
+        };
+        if let Some(ref mut run) = self.in_flight {
+            run.started_unix = run.started_unix.min(now);
+        }
         self.last_observed_unix = now;
         self.last_success_unix = self.last_success_unix.filter(|time| *time <= now);
         self.next_due_unix = next;
@@ -352,5 +395,18 @@ mod tests {
         assert!(DreamSchedule::new(0, 60, 0).is_err());
         assert!(DreamSchedule::new(60, MAX_INTERVAL_SECONDS + 1, 0).is_err());
         assert!(DreamSchedule::from_json(&" ".repeat(MAX_JSON_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn force_rebase_recovers_backwards_clock_while_in_flight_and_begin_manual_works() {
+        let mut s = DreamSchedule::new(3600, 60, 1000).unwrap();
+        s.configure(true, 3600, 60, 1000).unwrap();
+        let run = s.begin_manual(1010).unwrap();
+        assert_eq!(s.begin_manual(1015), Err(ScheduleError::Busy));
+        // Clock jumps backward while run is in flight: force_rebase_clock unblocks without losing run.
+        s.force_rebase_clock(500).unwrap();
+        assert!(s.in_flight().is_some());
+        s.succeeded(run.id, 505).unwrap();
+        assert!(s.in_flight().is_none());
     }
 }

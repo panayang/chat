@@ -34,11 +34,13 @@ mod ui {
             model_id: String::new(),
             kind: ModelKind::Model,
             endpoint: None,
+            base_url: None,
             documentation: None,
             protocol: String::new(),
             capabilities: BTreeSet::new(),
             input: BTreeSet::new(),
             output: BTreeSet::new(),
+            pricing: chat_core::Pricing::default(),
         }
     }
     #[component]

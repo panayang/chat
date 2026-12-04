@@ -41,6 +41,20 @@ pub struct Balance {
     pub limit_microusd: i64,
     pub committed_microusd: i64,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoBudgetStatus {
+    pub enabled: bool,
+    pub limit_microusd: i64,
+    pub spent_microusd: i64,
+    pub reserved_microusd: i64,
+    pub period_days: u32,
+    pub period_start_unix: i64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoSpendTicket {
+    pub request_id: Uuid,
+    pub estimated_microusd: i64,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reservation {
     pub request_id: Uuid,
@@ -160,10 +174,16 @@ impl Ledger {
         sqlx::query("CREATE TABLE IF NOT EXISTS task_policies (task TEXT PRIMARY KEY NOT NULL, maximum_micro INTEGER NOT NULL CHECK(maximum_micro>0))").execute(&pool).await.map_err(|_| Error::Database)?;
         sqlx::query("CREATE TABLE IF NOT EXISTS settlements (request_id TEXT PRIMARY KEY NOT NULL, actual_micro INTEGER NOT NULL CHECK(actual_micro>=0))").execute(&pool).await.map_err(|_| Error::Database)?;
         sqlx::query("CREATE TABLE IF NOT EXISTS reservation_meta (request_id TEXT PRIMARY KEY NOT NULL, created_unix INTEGER NOT NULL)").execute(&pool).await.map_err(|_| Error::Database)?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS auto_budget (id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0, limit_micro INTEGER NOT NULL DEFAULT 0 CHECK(limit_micro>=0), spent_micro INTEGER NOT NULL DEFAULT 0 CHECK(spent_micro>=0), reserved_micro INTEGER NOT NULL DEFAULT 0 CHECK(reserved_micro>=0), period_days INTEGER NOT NULL DEFAULT 30 CHECK(period_days>=0), period_start_unix INTEGER NOT NULL DEFAULT 0)").execute(&pool).await.map_err(|_| Error::Database)?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS auto_reservations (request_id TEXT PRIMARY KEY NOT NULL, task TEXT NOT NULL, estimated_micro INTEGER NOT NULL CHECK(estimated_micro>=0), created_unix INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('reserved','settled','released')), actual_micro INTEGER)").execute(&pool).await.map_err(|_| Error::Database)?;
         Ok(Self {
             pool,
             lock_directory,
         })
+    }
+    fn remove_lock_file(&self, id: Uuid) {
+        let path = self.lock_directory.join(format!("{id}.lock"));
+        let _ = std::fs::remove_file(path);
     }
     /// Acquire before reserving, and keep the returned lease alive through the
     /// entire network operation. Locks are advisory and do not constrain other
@@ -432,7 +452,7 @@ impl Ledger {
         if actual < 0 {
             return Err(Error::InvalidAmount);
         }
-        let _lease = self.acquire_request_lease(id)?;
+        let lease = self.acquire_request_lease(id)?;
         let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
         let inserted = sqlx::query("INSERT INTO settlements (request_id,actual_micro) SELECT request_id,? FROM reservations WHERE request_id=? ON CONFLICT(request_id) DO NOTHING").bind(actual).bind(id.to_string()).execute(&mut *tx).await.map_err(|_| Error::Database)?.rows_affected();
         if inserted == 0 {
@@ -460,6 +480,246 @@ impl Ledger {
             tx.rollback().await.map_err(|_| Error::Database)?;
             return Err(Error::InvalidAmount);
         }
+        tx.commit().await.map_err(|_| Error::Database)?;
+        drop(lease);
+        self.remove_lock_file(id);
+        Ok(())
+    }
+
+    /// Read automatic USD cap and cumulative/period spend. Never blocks if unconfigured.
+    pub async fn auto_policy(&self, now_unix: i64) -> Result<AutoBudgetStatus, Error> {
+        let row: Option<(i64, i64, i64, i64, i64, i64)> = sqlx::query_as(
+            "SELECT enabled, limit_micro, spent_micro, reserved_micro, period_days, period_start_unix FROM auto_budget WHERE id=1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| Error::Database)?;
+        let Some((
+            enabled,
+            limit_micro,
+            mut spent_micro,
+            reserved_micro,
+            period_days,
+            mut period_start_unix,
+        )) = row
+        else {
+            return Ok(AutoBudgetStatus {
+                enabled: false,
+                limit_microusd: 0,
+                spent_microusd: 0,
+                reserved_microusd: 0,
+                period_days: 30,
+                period_start_unix: now_unix,
+            });
+        };
+        if period_days > 0 && period_start_unix > 0 {
+            let period_secs = period_days.saturating_mul(86_400);
+            if now_unix.saturating_sub(period_start_unix) >= period_secs && reserved_micro == 0 {
+                spent_micro = 0;
+                period_start_unix = now_unix;
+            }
+        }
+        Ok(AutoBudgetStatus {
+            enabled: enabled != 0,
+            limit_microusd: limit_micro,
+            spent_microusd: spent_micro,
+            reserved_microusd: reserved_micro,
+            period_days: u32::try_from(period_days).unwrap_or(30),
+            period_start_unix,
+        })
+    }
+
+    pub async fn configure_auto(
+        &self,
+        enabled: bool,
+        limit_microusd: i64,
+        period_days: u32,
+        now_unix: i64,
+    ) -> Result<(), Error> {
+        if limit_microusd < 0 {
+            return Err(Error::InvalidAmount);
+        }
+        sqlx::query(
+            "INSERT INTO auto_budget (id, enabled, limit_micro, spent_micro, reserved_micro, period_days, period_start_unix)
+             VALUES (1, ?, ?, 0, 0, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled, limit_micro=excluded.limit_micro, period_days=excluded.period_days,
+             period_start_unix = CASE WHEN auto_budget.period_start_unix = 0 THEN excluded.period_start_unix ELSE auto_budget.period_start_unix END",
+        )
+        .bind(i64::from(enabled))
+        .bind(limit_microusd)
+        .bind(i64::from(period_days))
+        .bind(now_unix)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| Error::Database)?;
+        Ok(())
+    }
+
+    pub async fn reset_auto_period(&self, now_unix: i64) -> Result<(), Error> {
+        sqlx::query("UPDATE auto_budget SET spent_micro=0, period_start_unix=? WHERE id=1")
+            .bind(now_unix)
+            .execute(&self.pool)
+            .await
+            .map_err(|_| Error::Database)?;
+        Ok(())
+    }
+
+    /// Precheck and reserve an estimated USD cost before sending. Succeeds immediately
+    /// when budget enforcement is disabled; checks cap only when `enabled = true`.
+    pub async fn precheck_auto(
+        &self,
+        request_id: Uuid,
+        task: &str,
+        estimated_microusd: i64,
+        now_unix: i64,
+    ) -> Result<AutoSpendTicket, Error> {
+        validate_task(task)?;
+        if estimated_microusd < 0 {
+            return Err(Error::InvalidAmount);
+        }
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO auto_budget (id, enabled, limit_micro, spent_micro, reserved_micro, period_days, period_start_unix)
+             VALUES (1, 0, 0, 0, 0, 30, ?)",
+        )
+        .bind(now_unix)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| Error::Database)?;
+        let (enabled, limit_micro, mut spent_micro, reserved_micro, period_days, period_start_unix): (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT enabled, limit_micro, spent_micro, reserved_micro, period_days, period_start_unix FROM auto_budget WHERE id=1",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| Error::Database)?;
+
+        if period_days > 0 && period_start_unix > 0 {
+            let period_secs = period_days.saturating_mul(86_400);
+            if now_unix.saturating_sub(period_start_unix) >= period_secs && reserved_micro == 0 {
+                spent_micro = 0;
+                sqlx::query("UPDATE auto_budget SET spent_micro=0, period_start_unix=? WHERE id=1")
+                    .bind(now_unix)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|_| Error::Database)?;
+            }
+        }
+        if enabled != 0 {
+            let projected = spent_micro
+                .checked_add(reserved_micro)
+                .and_then(|v| v.checked_add(estimated_microusd))
+                .ok_or(Error::LimitExceeded)?;
+            if projected > limit_micro {
+                tx.rollback().await.map_err(|_| Error::Database)?;
+                return Err(Error::LimitExceeded);
+            }
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO auto_reservations (request_id, task, estimated_micro, created_unix, state) VALUES (?, ?, ?, ?, 'reserved') ON CONFLICT(request_id) DO NOTHING",
+        )
+        .bind(request_id.to_string())
+        .bind(task)
+        .bind(estimated_microusd)
+        .bind(now_unix)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| Error::Database)?
+        .rows_affected();
+        if inserted != 1 {
+            tx.rollback().await.map_err(|_| Error::Database)?;
+            return Err(Error::Duplicate);
+        }
+        sqlx::query("UPDATE auto_budget SET reserved_micro = reserved_micro + ? WHERE id=1")
+            .bind(estimated_microusd)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| Error::Database)?;
+        tx.commit().await.map_err(|_| Error::Database)?;
+        Ok(AutoSpendTicket {
+            request_id,
+            estimated_microusd,
+        })
+    }
+
+    /// Automatically settle a completed request using computed provider cost.
+    pub async fn settle_auto(&self, request_id: Uuid, actual_microusd: i64) -> Result<(), Error> {
+        if actual_microusd < 0 {
+            return Err(Error::InvalidAmount);
+        }
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
+        let row: Option<(i64, String, Option<i64>)> = sqlx::query_as(
+            "SELECT estimated_micro, state, actual_micro FROM auto_reservations WHERE request_id=?",
+        )
+        .bind(request_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| Error::Database)?;
+        let Some((estimated, state, prev_actual)) = row else {
+            tx.rollback().await.map_err(|_| Error::Database)?;
+            return Err(Error::MissingReservation);
+        };
+        match state.as_str() {
+            "settled" if prev_actual == Some(actual_microusd) => {
+                tx.rollback().await.map_err(|_| Error::Database)?;
+                return Ok(());
+            }
+            "settled" | "released" => {
+                tx.rollback().await.map_err(|_| Error::Database)?;
+                return Err(Error::ConflictingSettlement);
+            }
+            _ => {}
+        }
+        sqlx::query("UPDATE auto_reservations SET state='settled', actual_micro=? WHERE request_id=?")
+            .bind(actual_microusd)
+            .bind(request_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| Error::Database)?;
+        sqlx::query(
+            "UPDATE auto_budget SET reserved_micro = MAX(0, reserved_micro - ?), spent_micro = spent_micro + ? WHERE id=1",
+        )
+        .bind(estimated)
+        .bind(actual_microusd)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| Error::Database)?;
+        tx.commit().await.map_err(|_| Error::Database)?;
+        Ok(())
+    }
+
+    /// Release an auto-budget reservation when a call failed before any provider dispatch.
+    pub async fn release_auto(&self, request_id: Uuid) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "SELECT estimated_micro, state FROM auto_reservations WHERE request_id=?",
+        )
+        .bind(request_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| Error::Database)?;
+        let Some((estimated, state)) = row else {
+            return Ok(());
+        };
+        if state != "reserved" {
+            return Ok(());
+        }
+        sqlx::query("UPDATE auto_reservations SET state='released', actual_micro=0 WHERE request_id=?")
+            .bind(request_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| Error::Database)?;
+        sqlx::query("UPDATE auto_budget SET reserved_micro = MAX(0, reserved_micro - ?) WHERE id=1")
+            .bind(estimated)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| Error::Database)?;
         tx.commit().await.map_err(|_| Error::Database)?;
         Ok(())
     }
@@ -731,5 +991,46 @@ mod tests {
             Ledger::open(&target).await,
             Err(Error::InvalidPath)
         ));
+    }
+
+    #[tokio::test]
+    async fn auto_budget_is_non_blocking_by_default_and_auto_settles_with_period_rollover() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::open(&dir.path().join("auto.db")).await.unwrap();
+        let r1 = Uuid::new_v4();
+        let t1 = ledger.precheck_auto(r1, "chat", 5_000, 1_000).await.unwrap();
+        assert_eq!(t1.estimated_microusd, 5_000);
+        ledger.settle_auto(r1, 2_500).await.unwrap();
+        let status = ledger.auto_policy(1_000).await.unwrap();
+        assert!(!status.enabled);
+        assert_eq!(status.spent_microusd, 2_500);
+        assert_eq!(status.reserved_microusd, 0);
+
+        ledger.configure_auto(true, 10_000, 30, 1_000).await.unwrap();
+        let r2 = Uuid::new_v4();
+        ledger.precheck_auto(r2, "chat", 7_000, 1_100).await.unwrap();
+        let r3 = Uuid::new_v4();
+        assert_eq!(
+            ledger.precheck_auto(r3, "chat", 1_000, 1_100).await,
+            Err(Error::LimitExceeded)
+        );
+        ledger.release_auto(r2).await.unwrap();
+        assert_eq!(ledger.auto_policy(1_100).await.unwrap().reserved_microusd, 0);
+
+        // After 30 days, spent resets automatically.
+        let r4 = Uuid::new_v4();
+        ledger
+            .precheck_auto(r4, "chat", 9_000, 1_000 + 30 * 86_400 + 1)
+            .await
+            .unwrap();
+        ledger.settle_auto(r4, 9_000).await.unwrap();
+        assert_eq!(
+            ledger
+                .auto_policy(1_000 + 30 * 86_400 + 1)
+                .await
+                .unwrap()
+                .spent_microusd,
+            9_000
+        );
     }
 }

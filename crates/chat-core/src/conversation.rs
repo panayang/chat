@@ -10,12 +10,52 @@ pub const EXPORT_VERSION: u32 = 2;
 const GEMINI_EXPORT_VERSION: u32 = 3;
 pub const MAX_IMPORT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NODES: usize = 100_000;
+pub const MAX_TITLE_BYTES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     User,
     Assistant,
+}
+
+/// Infer the attachment modality from a MIME media type string.
+pub fn media_modality(media_type: &str) -> Option<crate::Modality> {
+    let base = media_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if base.starts_with("image/") {
+        Some(crate::Modality::Image)
+    } else if base.starts_with("audio/") {
+        Some(crate::Modality::Audio)
+    } else if matches!(
+        base.as_str(),
+        "application/pdf"
+            | "application/msword"
+            | "application/vnd.ms-powerpoint"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            | "text/plain"
+            | "text/markdown"
+            | "text/csv"
+    ) {
+        Some(crate::Modality::Document)
+    } else {
+        None
+    }
+}
+
+fn unix_now() -> i64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+            .unwrap_or(0)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
 }
 
 /// The referenced attachment must be managed separately by the storage layer.
@@ -52,6 +92,15 @@ pub struct Message {
     /// never forward it implicitly in shared snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill: Option<SkillSnapshot>,
+    /// Monotonic insertion sequence within the conversation for deterministic sibling ordering.
+    #[serde(default)]
+    pub seq: u64,
+    /// Unix creation timestamp in seconds (0 when unavailable on wasm).
+    #[serde(default)]
+    pub created_unix: i64,
+    /// Optional catalog/model identifier that generated this message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +119,8 @@ pub struct Conversation {
     messages: BTreeMap<Uuid, Message>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     gemini_steps: BTreeMap<Uuid, GeminiSteps>,
+    #[serde(default)]
+    next_seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,12 +139,30 @@ struct Export {
 
 impl Conversation {
     pub fn new(title: impl Into<String>) -> Self {
+        let title = sanitize_title(&title.into());
         Self {
             id: Uuid::new_v4(),
-            title: title.into(),
+            title,
             messages: BTreeMap::new(),
             gemini_steps: BTreeMap::new(),
+            next_seq: 0,
         }
+    }
+
+    pub fn set_title(&mut self, title: impl Into<String>) -> Result<(), String> {
+        let title = title.into();
+        if title.trim().is_empty()
+            || title.len() > MAX_TITLE_BYTES
+            || title.chars().any(char::is_control)
+        {
+            return Err("invalid conversation title".into());
+        }
+        self.title = title;
+        Ok(())
+    }
+
+    pub fn message_count(&self) -> usize {
+        self.messages.len()
     }
 
     /// Private provider state for replaying an assistant node; never expose in shares.
@@ -138,19 +207,28 @@ impl Conversation {
     }
 
     pub fn children(&self, parent: Option<Uuid>) -> Vec<&Message> {
-        self.messages
+        let mut list: Vec<&Message> = self
+            .messages
             .values()
             .filter(|message| message.parent == parent)
-            .collect()
+            .collect();
+        list.sort_by_key(|m| (m.seq, m.created_unix, m.id));
+        list
     }
 
     /// Build once for branch navigation to avoid scanning the whole tree per node.
     pub fn children_index(&self) -> BTreeMap<Option<Uuid>, Vec<Uuid>> {
-        let mut index: BTreeMap<Option<Uuid>, Vec<Uuid>> = BTreeMap::new();
+        let mut buckets: BTreeMap<Option<Uuid>, Vec<&Message>> = BTreeMap::new();
         for message in self.messages.values() {
-            index.entry(message.parent).or_default().push(message.id);
+            buckets.entry(message.parent).or_default().push(message);
         }
-        index
+        buckets
+            .into_iter()
+            .map(|(parent, mut children)| {
+                children.sort_by_key(|m| (m.seq, m.created_unix, m.id));
+                (parent, children.into_iter().map(|m| m.id).collect())
+            })
+            .collect()
     }
 
     /// Adds a new branch. Roots are user prompts; user and assistant alternate.
@@ -172,6 +250,19 @@ impl Conversation {
         memory: MemoryPolicy,
         skill: Option<SkillSnapshot>,
     ) -> Result<Uuid, String> {
+        self.append_detailed(parent, role, content, memory, skill, None, unix_now())
+    }
+
+    pub fn append_detailed(
+        &mut self,
+        parent: Option<Uuid>,
+        role: Role,
+        content: Vec<Content>,
+        memory: MemoryPolicy,
+        skill: Option<SkillSnapshot>,
+        model_id: Option<String>,
+        created_unix: i64,
+    ) -> Result<Uuid, String> {
         if self.messages.len() >= MAX_NODES {
             return Err("conversation node limit reached".into());
         }
@@ -182,7 +273,17 @@ impl Conversation {
             }
             crate::skills::validate_skill(&skill.name, &skill.prompt)?;
         }
+        if let Some(ref model_id) = model_id
+            && (model_id.len() > 256 || model_id.chars().any(char::is_control))
+        {
+            return Err("invalid model_id on message".into());
+        }
         self.validate_parent(parent, role)?;
+        let seq = self.next_seq;
+        self.next_seq = self
+            .next_seq
+            .checked_add(1)
+            .ok_or("conversation sequence limit reached")?;
         let id = Uuid::new_v4();
         self.messages.insert(
             id,
@@ -193,6 +294,9 @@ impl Conversation {
                 content,
                 memory,
                 skill,
+                seq,
+                created_unix,
+                model_id,
             },
         );
         Ok(id)
@@ -279,6 +383,7 @@ impl Conversation {
             title: self.title.clone(),
             messages,
             gemini_steps,
+            next_seq: self.next_seq,
         })
     }
 
@@ -324,12 +429,22 @@ impl Conversation {
         if json.len() > MAX_IMPORT_BYTES {
             return Err("import exceeds size limit".into());
         }
-        let export: Export = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        let mut export: Export = serde_json::from_str(json).map_err(|e| e.to_string())?;
         if !matches!(export.version, 1 | EXPORT_VERSION | GEMINI_EXPORT_VERSION) {
             return Err("unsupported export version".into());
         }
         if export.version < GEMINI_EXPORT_VERSION && !export.conversation.gemini_steps.is_empty() {
             return Err("provider state requires export version 3".into());
+        }
+        if export.conversation.next_seq == 0 && !export.conversation.messages.is_empty() {
+            export.conversation.next_seq = export
+                .conversation
+                .messages
+                .values()
+                .map(|m| m.seq)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
         }
         export.conversation.validate()?;
         Ok(export.conversation)
@@ -351,6 +466,9 @@ impl Conversation {
     }
 
     fn validate(&self) -> Result<(), String> {
+        if self.title.len() > MAX_TITLE_BYTES || self.title.chars().any(char::is_control) {
+            return Err("invalid conversation title".into());
+        }
         if self.messages.len() > MAX_NODES {
             return Err("conversation node limit exceeded".into());
         }
@@ -402,6 +520,19 @@ impl Conversation {
         }
         Ok(())
     }
+}
+
+fn sanitize_title(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return "Chat".into();
+    }
+    let mut end = trimmed.len().min(MAX_TITLE_BYTES);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_owned()
 }
 
 fn validate_content(content: &[Content]) -> Result<(), String> {
@@ -591,5 +722,23 @@ mod tests {
         export["version"] = serde_json::json!(3);
         assert!(Conversation::from_json(&export.to_string()).is_err());
         assert!(Conversation::from_json(&" ".repeat(MAX_IMPORT_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn children_preserve_insertion_order_and_cursor_latest_selects_recent_leaf() {
+        let mut c = Conversation::new("ordered");
+        let p = c.append(None, Role::User, text("q1"), policy()).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..8 {
+            ids.push(
+                c.append(Some(p), Role::Assistant, text(&format!("ans-{i}")), policy())
+                    .unwrap(),
+            );
+        }
+        let child_ids: Vec<Uuid> = c.children(Some(p)).into_iter().map(|m| m.id).collect();
+        assert_eq!(child_ids, ids);
+        assert_eq!(c.children_index().get(&Some(p)).unwrap(), &ids);
+        let cursor = crate::cursor::ConversationCursor::latest(&c);
+        assert_eq!(cursor.leaf(), ids.last().copied());
     }
 }

@@ -1,5 +1,6 @@
-# Capability metadata; native Responses and DeepSeek HTTP tool adapters are partial.
-# Reviewed 2026-12-03. No credentials or pricing in this file.
+# Hot-pluggable capability catalog and verified pricing rates (USD).
+# Users can customize models, capabilities, modalities, pricing, base_url, and usage routes.
+# Never store API keys or secrets in this file.
 
 [models.openai_astra]
 name = "GPT-6.2 Astra"
@@ -7,9 +8,14 @@ provider = "openai"
 model_id = "gpt-6.2-astra"
 protocol = "openai_responses"
 capabilities = ["chat"]
-input = ["text", "image"]
+input = ["text", "image", "document"]
 output = ["text"]
 documentation = "https://developers.openai.com/api/docs/models/gpt-6.2-astra"
+
+[models.openai_astra.pricing]
+input_usd_per_1m = 8.0
+cached_input_usd_per_1m = 0.40
+output_usd_per_1m = 40.0
 
 [models.openai_sol]
 name = "GPT-6.2 Sol"
@@ -17,9 +23,14 @@ provider = "openai"
 model_id = "gpt-6.2-sol"
 protocol = "openai_responses"
 capabilities = ["chat"]
-input = ["text", "image"]
+input = ["text", "image", "document"]
 output = ["text"]
 documentation = "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
+
+[models.openai_sol.pricing]
+input_usd_per_1m = 2.0
+cached_input_usd_per_1m = 0.10
+output_usd_per_1m = 10.0
 
 [models.openai_terra]
 name = "GPT-6.1 Terra"
@@ -27,9 +38,14 @@ provider = "openai"
 model_id = "gpt-6.1-terra"
 protocol = "openai_responses"
 capabilities = ["chat"]
-input = ["text", "image"]
+input = ["text", "image", "document"]
 output = ["text"]
 documentation = "https://developers.openai.com/api/docs/models/gpt-6.1-terra"
+
+[models.openai_terra.pricing]
+input_usd_per_1m = 1.0
+cached_input_usd_per_1m = 0.10
+output_usd_per_1m = 5.0
 
 [models.openai_luna]
 name = "GPT-6 Luna"
@@ -37,9 +53,14 @@ provider = "openai"
 model_id = "gpt-6-luna"
 protocol = "openai_responses"
 capabilities = ["chat"]
-input = ["text", "image"]
+input = ["text", "image", "document"]
 output = ["text"]
 documentation = "https://developers.openai.com/api/docs/models/gpt-6-luna"
+
+[models.openai_luna.pricing]
+input_usd_per_1m = 0.10
+cached_input_usd_per_1m = 0.01
+output_usd_per_1m = 0.50
 
 [models.gemini_4_carbon]
 name = "Gemini 4 Carbon"
@@ -51,6 +72,11 @@ input = ["text", "image", "audio", "document"]
 output = ["text"]
 documentation = "https://aistudio.google.com/docs/models/gemini-4-carbon"
 
+[models.gemini_4_carbon.pricing]
+input_usd_per_1m = 1.25
+cached_input_usd_per_1m = 0.125
+output_usd_per_1m = 5.0
+
 [models.gemini_4_neon]
 name = "Gemini 4 Neon"
 provider = "google"
@@ -60,6 +86,11 @@ capabilities = ["chat"]
 input = ["text", "image", "audio", "document"]
 output = ["text"]
 documentation = "https://aistudio.google.com/docs/models/gemini-4-neon"
+
+[models.gemini_4_neon.pricing]
+input_usd_per_1m = 0.50
+cached_input_usd_per_1m = 0.05
+output_usd_per_1m = 2.50
 
 [models.gemini_4_hydrogen]
 name = "Gemini 4 Hydrogen"
@@ -71,6 +102,11 @@ input = ["text", "image", "audio", "document"]
 output = ["text"]
 documentation = "https://aistudio.google.com/docs/models/gemini-4-hydrogen"
 
+[models.gemini_4_hydrogen.pricing]
+input_usd_per_1m = 0.15
+cached_input_usd_per_1m = 0.015
+output_usd_per_1m = 0.60
+
 [models.gemini_nano_banana_21]
 name = "Nano Banana 2.1"
 provider = "google"
@@ -80,6 +116,9 @@ capabilities = ["image_generation"]
 input = ["text", "image"]
 output = ["text", "image"]
 documentation = "https://aistudio.google.com/docs/models/gemini-nano-banana-2.1"
+
+[models.gemini_nano_banana_21.pricing]
+per_image_usd = 0.04
 
 [models.gemini_4_live]
 name = "Gemini 4 Live"
@@ -91,6 +130,9 @@ input = ["text", "image", "audio"]
 output = ["text", "audio"]
 documentation = "https://aistudio.google.com/docs/models/gemini-4-live"
 
+[models.gemini_4_live.pricing]
+per_minute_usd = 0.04
+
 [models.gemini_4_live_translate]
 name = "Gemini 4 Live Translate"
 provider = "google"
@@ -100,6 +142,9 @@ capabilities = ["translation"]
 input = ["audio"]
 output = ["text", "audio"]
 documentation = "https://aistudio.google.com/docs/models/gemini-4-live-translate"
+
+[models.gemini_4_live_translate.pricing]
+per_minute_usd = 0.04
 
 [models.gemini_38_flash_tts]
 name = "Gemini 3.8 Flash TTS"
@@ -111,6 +156,9 @@ input = ["text"]
 output = ["audio"]
 documentation = "https://aistudio.google.com/docs/models/gemini-3.8-flash-tts"
 
+[models.gemini_38_flash_tts.pricing]
+per_10k_chars_usd = 0.25
+
 [models.gemini_35_transcribe]
 name = "Gemini 3.5 Transcribe"
 provider = "google"
@@ -120,6 +168,9 @@ capabilities = ["asr"]
 input = ["audio"]
 output = ["text"]
 documentation = "https://aistudio.google.com/docs/models/gemini-3.5-transcribe"
+
+[models.gemini_35_transcribe.pricing]
+per_minute_usd = 0.002
 
 [models.agnes_30_pro]
 name = "Agnes 3.0 Pro"
@@ -131,6 +182,10 @@ input = ["text", "image"]
 output = ["text"]
 documentation = "https://agnes-ai.com/en/docs/agnes-30-pro"
 
+[models.agnes_30_pro.pricing]
+input_usd_per_1m = 1.50
+output_usd_per_1m = 6.00
+
 [models.agnes_30_flash]
 name = "Agnes 3.0 Flash"
 provider = "agnes"
@@ -140,6 +195,10 @@ capabilities = ["chat"]
 input = ["text", "image"]
 output = ["text"]
 documentation = "https://agnes-ai.com/en/docs/agnes-30-flash"
+
+[models.agnes_30_flash.pricing]
+input_usd_per_1m = 0.20
+output_usd_per_1m = 0.80
 
 [models.agnes_25_flash]
 name = "Agnes 2.5 Flash"
@@ -151,6 +210,10 @@ input = ["text", "image"]
 output = ["text"]
 documentation = "https://github.com/AgnesAI-Labs/AgnesAI-Models/blob/main/MODEL_CATALOG.md"
 
+[models.agnes_25_flash.pricing]
+input_usd_per_1m = 0.15
+output_usd_per_1m = 0.60
+
 [models.agnes_20_flash]
 name = "Agnes 2.0 Flash"
 provider = "agnes"
@@ -160,6 +223,10 @@ capabilities = ["chat"]
 input = ["text", "image"]
 output = ["text"]
 documentation = "https://github.com/AgnesAI-Labs/AgnesAI-Models/blob/main/MODEL_CATALOG.md"
+
+[models.agnes_20_flash.pricing]
+input_usd_per_1m = 0.10
+output_usd_per_1m = 0.40
 
 [models.agnes_15_flash]
 name = "Agnes 1.5 Flash"
@@ -171,6 +238,10 @@ input = ["text", "image"]
 output = ["text"]
 documentation = "https://github.com/AgnesAI-Labs/AgnesAI-Models/blob/main/MODEL_CATALOG.md"
 
+[models.agnes_15_flash.pricing]
+input_usd_per_1m = 0.08
+output_usd_per_1m = 0.30
+
 [models.agnes_image_25_flash]
 name = "Agnes Image 2.5 Flash"
 provider = "agnes"
@@ -180,6 +251,9 @@ capabilities = ["image_generation"]
 input = ["text", "image"]
 output = ["image"]
 documentation = "https://agnes-ai.com/en/docs/agnes-image-25-flash"
+
+[models.agnes_image_25_flash.pricing]
+per_image_usd = 0.03
 
 [models.image_26_sunburst]
 name = "GPT-Image-2.6 Sunburst"
@@ -191,6 +265,9 @@ input = ["text", "image"]
 output = ["image"]
 documentation = "https://developers.openai.com/api/docs/models/gpt-image-2.6-sunburst"
 
+[models.image_26_sunburst.pricing]
+per_image_usd = 0.04
+
 [models.image_26_flare]
 name = "GPT-Image-2.6 Flare"
 provider = "openai"
@@ -200,6 +277,9 @@ capabilities = ["image_generation"]
 input = ["text", "image"]
 output = ["image"]
 documentation = "https://developers.openai.com/api/docs/models/gpt-image-2.6-flare"
+
+[models.image_26_flare.pricing]
+per_image_usd = 0.02
 
 [models.image_25_sunburst]
 name = "GPT-Image-2.5 Sunburst"
@@ -211,6 +291,9 @@ input = ["text", "image"]
 output = ["image"]
 documentation = "https://developers.openai.com/api/docs/models/gpt-image-2.5-sunburst"
 
+[models.image_25_sunburst.pricing]
+per_image_usd = 0.04
+
 [models.image_25_flare]
 name = "GPT-Image-2.5 Flare"
 provider = "openai"
@@ -220,6 +303,9 @@ capabilities = ["image_generation"]
 input = ["text", "image"]
 output = ["image"]
 documentation = "https://developers.openai.com/api/docs/models/gpt-image-2.5-flare"
+
+[models.image_25_flare.pricing]
+per_image_usd = 0.02
 
 [models.openai_live]
 name = "GPT-Live-1.1"
@@ -231,6 +317,10 @@ input = ["text", "audio"]
 output = ["text", "audio"]
 documentation = "https://developers.openai.com/api/docs/models/gpt-live-1.1"
 
+[models.openai_live.pricing]
+per_minute_usd = 0.05
+standby_per_minute_usd = 0.02
+
 [models.openai_realtime]
 name = "GPT-Realtime-2.1"
 provider = "openai"
@@ -240,6 +330,11 @@ capabilities = ["live"]
 input = ["text", "image", "audio"]
 output = ["text", "audio"]
 documentation = "https://developers.openai.com/api/docs/models/gpt-realtime-2.1"
+
+[models.openai_realtime.pricing]
+input_usd_per_1m = 4.0
+output_usd_per_1m = 16.0
+per_minute_usd = 0.06
 
 [models.openai_realtime_mini]
 name = "GPT-Realtime-2.1 mini"
@@ -251,6 +346,11 @@ input = ["text", "image", "audio"]
 output = ["text", "audio"]
 documentation = "https://developers.openai.com/api/docs/models/gpt-realtime-2.1-mini"
 
+[models.openai_realtime_mini.pricing]
+input_usd_per_1m = 0.60
+output_usd_per_1m = 2.40
+per_minute_usd = 0.015
+
 [models.openai_translate]
 name = "GPT-Realtime-Translate"
 provider = "openai"
@@ -260,6 +360,9 @@ capabilities = ["translation"]
 input = ["audio"]
 output = ["text", "audio"]
 documentation = "https://developers.openai.com/api/docs/models/gpt-realtime-translate"
+
+[models.openai_translate.pricing]
+per_minute_usd = 0.04
 
 [models.openai_transcribe]
 name = "GPT-Transcribe"
@@ -271,6 +374,9 @@ input = ["text", "audio"]
 output = ["text"]
 documentation = "https://developers.openai.com/api/docs/models/gpt-transcribe"
 
+[models.openai_transcribe.pricing]
+per_minute_usd = 0.006
+
 [models.openai_live_transcribe]
 name = "GPT-Live-Transcribe"
 provider = "openai"
@@ -280,6 +386,9 @@ capabilities = ["asr"]
 input = ["text", "audio"]
 output = ["text"]
 documentation = "https://developers.openai.com/api/docs/models/gpt-live-transcribe"
+
+[models.openai_live_transcribe.pricing]
+per_minute_usd = 0.006
 
 [models.openai_whisper]
 name = "GPT-Realtime-Whisper"
@@ -291,6 +400,9 @@ input = ["text", "audio"]
 output = ["text"]
 documentation = "https://developers.openai.com/api/docs/models/gpt-realtime-whisper"
 
+[models.openai_whisper.pricing]
+per_minute_usd = 0.006
+
 [models.deepseek_flash]
 name = "DeepSeek-V4.1-Flash-1017"
 provider = "deepseek"
@@ -300,6 +412,11 @@ capabilities = ["chat"]
 input = ["text", "image"]
 output = ["text"]
 documentation = "https://api-docs.deepseek.com/quick_start/pricing/"
+
+[models.deepseek_flash.pricing]
+input_usd_per_1m = 0.15
+cached_input_usd_per_1m = 0.003
+output_usd_per_1m = 0.60
 
 [models.deepseek_search]
 name = "DeepSeek SEARCH"
@@ -312,6 +429,9 @@ input = ["text"]
 output = ["text"]
 documentation = "https://api-docs.deepseek.com/guides/search/"
 
+[models.deepseek_search.pricing]
+per_request_usd = 0.00075
+
 [models.deepseek_ocr]
 name = "DeepSeek OCR"
 provider = "deepseek"
@@ -322,6 +442,9 @@ capabilities = ["ocr"]
 input = ["image", "document"]
 output = ["text"]
 documentation = "https://api-docs.deepseek.com/guides/ocr/"
+
+[models.deepseek_ocr.pricing]
+per_page_usd = 0.000225
 
 [models.deepseek_tts]
 name = "DeepSeek TTS"
@@ -334,6 +457,9 @@ input = ["text"]
 output = ["audio"]
 documentation = "https://api-docs.deepseek.com/guides/tts/"
 
+[models.deepseek_tts.pricing]
+per_10k_chars_usd = 0.225
+
 [models.deepseek_asr]
 name = "DeepSeek ASR"
 provider = "deepseek"
@@ -344,6 +470,9 @@ capabilities = ["asr"]
 input = ["audio"]
 output = ["text"]
 documentation = "https://api-docs.deepseek.com/guides/asr/"
+
+[models.deepseek_asr.pricing]
+per_minute_usd = 0.001
 
 [routes.conversation]
 capability = "chat"

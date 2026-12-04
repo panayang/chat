@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
+pub const MAX_CATALOG_BYTES: usize = 512 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
@@ -37,8 +39,122 @@ pub enum ModelKind {
     Tool,
 }
 
+/// Optional per-model USD pricing rates used for automatic client & server cost accounting.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Pricing {
+    #[serde(default)]
+    pub input_usd_per_1m: f64,
+    #[serde(default)]
+    pub cached_input_usd_per_1m: f64,
+    #[serde(default)]
+    pub output_usd_per_1m: f64,
+    #[serde(default)]
+    pub per_image_usd: f64,
+    #[serde(default)]
+    pub per_request_usd: f64,
+    #[serde(default)]
+    pub per_page_usd: f64,
+    #[serde(default)]
+    pub per_10k_chars_usd: f64,
+    #[serde(default)]
+    pub per_minute_usd: f64,
+    #[serde(default)]
+    pub standby_per_minute_usd: f64,
+}
+
+/// Observed or worst-case resource units for converting model activity to micro-USD.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageMetrics {
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub images: u32,
+    pub requests: u32,
+    pub pages: u32,
+    pub chars: usize,
+    pub seconds: u64,
+    pub standby_seconds: u64,
+}
+
+impl Pricing {
+    pub fn is_zero(&self) -> bool {
+        [
+            self.input_usd_per_1m,
+            self.cached_input_usd_per_1m,
+            self.output_usd_per_1m,
+            self.per_image_usd,
+            self.per_request_usd,
+            self.per_page_usd,
+            self.per_10k_chars_usd,
+            self.per_minute_usd,
+            self.standby_per_minute_usd,
+        ]
+        .iter()
+        .all(|v| *v == 0.0)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let fields = [
+            self.input_usd_per_1m,
+            self.cached_input_usd_per_1m,
+            self.output_usd_per_1m,
+            self.per_image_usd,
+            self.per_request_usd,
+            self.per_page_usd,
+            self.per_10k_chars_usd,
+            self.per_minute_usd,
+            self.standby_per_minute_usd,
+        ];
+        if fields.iter().any(|v| !v.is_finite() || *v < 0.0 || *v > 100_000.0) {
+            return Err("invalid pricing rate".into());
+        }
+        Ok(())
+    }
+
+    /// Estimate cost in micro-USD ($1 = 1_000_000 µUSD) using direct micro-USD math.
+    pub fn estimate_microusd(&self, usage: UsageMetrics) -> i64 {
+        let uncached = usage.input_tokens.saturating_sub(usage.cached_tokens);
+        // $1 / 1M tokens == 1 µUSD / token; $1 / 10k chars == 100 µUSD / char.
+        let micro = (uncached as f64) * self.input_usd_per_1m
+            + (usage.cached_tokens as f64) * self.cached_input_usd_per_1m
+            + (usage.output_tokens as f64) * self.output_usd_per_1m
+            + f64::from(usage.images) * (self.per_image_usd * 1_000_000.0)
+            + f64::from(usage.requests) * (self.per_request_usd * 1_000_000.0)
+            + f64::from(usage.pages) * (self.per_page_usd * 1_000_000.0)
+            + (usage.chars as f64) * (self.per_10k_chars_usd * 100.0)
+            + (usage.seconds as f64) * (self.per_minute_usd * 1_000_000.0 / 60.0)
+            + (usage.standby_seconds as f64) * (self.standby_per_minute_usd * 1_000_000.0 / 60.0);
+        if !micro.is_finite() || micro <= 0.0 {
+            return 0;
+        }
+        let rounded = (micro - 1e-9).max(0.0).ceil();
+        let cap = (i64::MAX / 2) as f64;
+        if rounded >= cap {
+            i64::MAX / 2
+        } else {
+            rounded as i64
+        }
+    }
+}
+
+/// Standard application usage route keys paired with their expected capabilities.
+pub fn standard_usage_roles() -> &'static [(&'static str, Capability)] {
+    &[
+        ("conversation", Capability::Chat),
+        ("memory_summary", Capability::Chat),
+        ("search", Capability::Search),
+        ("ocr", Capability::Ocr),
+        ("read_aloud", Capability::Tts),
+        ("transcription", Capability::Asr),
+        ("live_conversation", Capability::Live),
+        ("image_generation", Capability::ImageGeneration),
+        ("live_translation", Capability::Translation),
+    ]
+}
+
 /// The protocol names an adapter implementation, not merely a vendor.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Model {
     pub name: String,
@@ -51,12 +167,17 @@ pub struct Model {
     /// A relative API path for standalone tools, never a secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+    /// Optional custom HTTPS base URL (for regional hubs or compatible relays).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub documentation: Option<String>,
     pub protocol: String,
     pub capabilities: BTreeSet<Capability>,
     pub input: BTreeSet<Modality>,
     pub output: BTreeSet<Modality>,
+    #[serde(default, skip_serializing_if = "Pricing::is_zero")]
+    pub pricing: Pricing,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -74,8 +195,28 @@ pub struct Catalog {
     pub routes: BTreeMap<String, Route>,
 }
 
+fn has_control_or_newline(value: &str) -> bool {
+    value.chars().any(char::is_control)
+}
+
+fn valid_https_base_url(value: &str) -> bool {
+    if value.len() > 512 || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some(rest) = value.strip_prefix("https://") else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.starts_with('/')
+        && !rest.contains('@')
+        && !rest.contains(['?', '#', '\\'])
+}
+
 impl Catalog {
     pub fn from_toml(input: &str) -> Result<Self, String> {
+        if input.len() > MAX_CATALOG_BYTES {
+            return Err("catalog exceeds 512 KiB limit".into());
+        }
         let catalog: Self = toml::from_str(input).map_err(|e| e.to_string())?;
         catalog.validate()?;
         Ok(catalog)
@@ -84,24 +225,57 @@ impl Catalog {
     pub fn validate(&self) -> Result<(), String> {
         for (id, model) in &self.models {
             if id.trim().is_empty()
+                || id.len() > 128
+                || id.trim() != id
+                || has_control_or_newline(id)
                 || [&model.name, &model.provider, &model.protocol]
                     .iter()
-                    .any(|v| v.trim().is_empty())
+                    .any(|v| v.trim().is_empty() || v.len() > 512 || has_control_or_newline(v))
+                || model.model_id.len() > 512
+                || has_control_or_newline(&model.model_id)
             {
-                return Err(format!("model {id:?} has an empty required field"));
+                return Err(format!("model {id:?} has an invalid or empty required field"));
             }
+            if let Some(base_url) = &model.base_url
+                && !valid_https_base_url(base_url)
+            {
+                return Err(format!("model {id:?} has an invalid base_url"));
+            }
+            if let Some(doc) = &model.documentation
+                && (doc.len() > 2048
+                    || doc.chars().any(|c| c.is_control() || c.is_whitespace())
+                    || !(doc.starts_with("https://") || doc.starts_with("http://")))
+            {
+                return Err(format!("model {id:?} has an invalid documentation URL"));
+            }
+            model.pricing.validate()?;
             match model.kind {
                 ModelKind::Model if model.model_id.trim().is_empty() => {
                     return Err(format!("model {id:?} has no model ID"));
                 }
                 ModelKind::Tool
                     if model.endpoint.as_ref().is_none_or(|path| {
-                        !path.starts_with('/')
+                        path.len() > 512
+                            || has_control_or_newline(path)
+                            || !path.starts_with('/')
                             || path.starts_with("//")
                             || path.contains(['?', '#', '\\'])
+                            || path.split('/').any(|seg| seg == "." || seg == "..")
                     }) =>
                 {
-                    return Err(format!("tool {id:?} needs a relative endpoint path"));
+                    return Err(format!("tool {id:?} needs a safe relative endpoint path"));
+                }
+                ModelKind::Model
+                    if model.endpoint.as_ref().is_some_and(|path| {
+                        path.len() > 512
+                            || has_control_or_newline(path)
+                            || !path.starts_with('/')
+                            || path.starts_with("//")
+                            || path.contains(['?', '#', '\\'])
+                            || path.split('/').any(|seg| seg == "." || seg == "..")
+                    }) =>
+                {
+                    return Err(format!("model {id:?} has an invalid endpoint path"));
                 }
                 _ => {}
             }
@@ -110,10 +284,52 @@ impl Catalog {
                     "model {id:?} must declare capabilities, input and output"
                 ));
             }
+            for &cap in &model.capabilities {
+                let ok = match cap {
+                    Capability::Chat | Capability::Search => {
+                        model.input.contains(&Modality::Text)
+                            && model.output.contains(&Modality::Text)
+                    }
+                    Capability::ImageGeneration => model.output.contains(&Modality::Image),
+                    Capability::Tts => {
+                        model.input.contains(&Modality::Text)
+                            && model.output.contains(&Modality::Audio)
+                    }
+                    Capability::Asr => {
+                        model.input.contains(&Modality::Audio)
+                            && model.output.contains(&Modality::Text)
+                    }
+                    Capability::Ocr => {
+                        (model.input.contains(&Modality::Image)
+                            || model.input.contains(&Modality::Document))
+                            && model.output.contains(&Modality::Text)
+                    }
+                    Capability::Live => {
+                        (model.input.contains(&Modality::Audio)
+                            || model.input.contains(&Modality::Text))
+                            && (model.output.contains(&Modality::Audio)
+                                || model.output.contains(&Modality::Text))
+                    }
+                    Capability::Translation => {
+                        model.input.contains(&Modality::Audio)
+                            && (model.output.contains(&Modality::Audio)
+                                || model.output.contains(&Modality::Text))
+                    }
+                };
+                if !ok {
+                    return Err(format!(
+                        "model {id:?} has incompatible input/output modalities for {cap:?}"
+                    ));
+                }
+            }
         }
         for (usage, route) in &self.routes {
-            if usage.trim().is_empty() {
-                return Err("empty usage name".into());
+            if usage.trim().is_empty()
+                || usage.len() > 128
+                || usage.trim() != usage
+                || has_control_or_newline(usage)
+            {
+                return Err("invalid usage name".into());
             }
             let model = self.models.get(&route.model).ok_or_else(|| {
                 format!("route {usage:?} references missing model {:?}", route.model)
@@ -234,12 +450,14 @@ impl std::fmt::Display for AnswerLanguage {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ConnectionMode {
     Byok,
     Server,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Storage {
     Synced,
     Local,
@@ -360,6 +578,42 @@ mod tests {
             Storage::default_for(ConnectionMode::Server),
             Storage::Synced
         );
+    }
+
+    #[test]
+    fn pricing_and_security_validation_work() {
+        let p = Pricing {
+            input_usd_per_1m: 2.0,
+            cached_input_usd_per_1m: 0.1,
+            output_usd_per_1m: 10.0,
+            per_image_usd: 0.04,
+            ..Default::default()
+        };
+        let cost = p.estimate_microusd(UsageMetrics {
+            input_tokens: 1_000,
+            cached_tokens: 500,
+            output_tokens: 100,
+            images: 1,
+            ..Default::default()
+        });
+        // 500 uncached @ $2/1M = $0.001 (1000 µUSD) + 500 cached @ $0.1/1M = $0.00005 (50 µUSD)
+        // + 100 output @ $10/1M = $0.001 (1000 µUSD) + 1 image @ $0.04 (40000 µUSD) = 42050 µUSD
+        assert_eq!(cost, 42_050);
+
+        let traversal = SAMPLE.replace("/v1/tools/search", "/v1/../secret");
+        assert!(Catalog::from_toml(&traversal).is_err());
+
+        let bad_url = format!("{SAMPLE}\n").replace(
+            "protocol = \"agnes_chat_completions\"",
+            "protocol = \"agnes_chat_completions\"\nbase_url = \"http://insecure.example/v1\"",
+        );
+        assert!(Catalog::from_toml(&bad_url).is_err());
+
+        let good_url = format!("{SAMPLE}\n").replace(
+            "protocol = \"agnes_chat_completions\"",
+            "protocol = \"agnes_chat_completions\"\nbase_url = \"https://api.agnes-ai.cn/v1\"",
+        );
+        assert!(Catalog::from_toml(&good_url).is_ok());
     }
 }
 

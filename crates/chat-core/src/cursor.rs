@@ -1,13 +1,37 @@
 //! Branch navigation shared by client interfaces.
 use crate::conversation::{Conversation, Role};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConversationCursor {
     conversation: Uuid,
     leaf: Option<Uuid>,
+    #[serde(with = "preferred_serde")]
     preferred: BTreeMap<Option<Uuid>, Uuid>,
+}
+
+mod preferred_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+    use uuid::Uuid;
+
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<Option<Uuid>, Uuid>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let pairs: Vec<(Option<Uuid>, Uuid)> = map.iter().map(|(k, v)| (*k, *v)).collect();
+        pairs.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<Option<Uuid>, Uuid>, D::Error> {
+        let pairs: Vec<(Option<Uuid>, Uuid)> = Vec::deserialize(d)?;
+        Ok(pairs.into_iter().collect())
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Siblings {
@@ -20,6 +44,37 @@ impl ConversationCursor {
             conversation: conversation.id,
             leaf: None,
             preferred: BTreeMap::new(),
+        }
+    }
+    /// Focus the most recent branch in the conversation (falling back to `None` when empty).
+    pub fn latest(conversation: &Conversation) -> Self {
+        let mut cursor = Self::new(conversation);
+        let index = conversation.children_index();
+        let mut parent: Option<Uuid> = None;
+        let mut leaf: Option<Uuid> = None;
+        while let Some(children) = index.get(&parent) {
+            let Some(&next) = children.last() else {
+                break;
+            };
+            cursor.preferred.insert(parent, next);
+            leaf = Some(next);
+            parent = Some(next);
+        }
+        cursor.leaf = leaf;
+        cursor
+    }
+    /// Re-validate cursor against `conversation`, falling back to `latest` if stale.
+    pub fn normalize(&mut self, conversation: &Conversation) {
+        if self.conversation != conversation.id {
+            *self = Self::latest(conversation);
+            return;
+        }
+        if let Some(leaf) = self.leaf {
+            if conversation.get(leaf).is_none() {
+                *self = Self::latest(conversation);
+            }
+        } else if !conversation.children(None).is_empty() {
+            *self = Self::latest(conversation);
         }
     }
     pub fn leaf(&self) -> Option<Uuid> {

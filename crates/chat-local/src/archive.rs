@@ -6,7 +6,7 @@ use chacha20poly1305::{
 };
 use chat_core::{
     Storage,
-    conversation::{Conversation, MAX_IMPORT_BYTES},
+    conversation::Conversation,
     memory::MemoryStore,
 };
 use rand_core::{OsRng, RngCore};
@@ -181,6 +181,13 @@ impl ArchiveStore {
     pub fn list_memory(&self) -> Result<Vec<Uuid>, String> {
         self.list_extension(".memory")
     }
+    pub fn delete(&self, id: Uuid, extension: &str) -> Result<(), String> {
+        if !matches!(extension, "archive" | "bundle" | "memory") {
+            return Err("unsupported snapshot type".into());
+        }
+        fs::remove_file(self.directory.join(format!("{id}.{extension}")))
+            .map_err(|e| e.to_string())
+    }
     fn list_extension(&self, extension: &str) -> Result<Vec<Uuid>, String> {
         let entries = match fs::read_dir(&self.directory) {
             Ok(entries) => entries,
@@ -211,7 +218,7 @@ impl ArchiveStore {
     }
 }
 /// Maximum size of an encrypted archive, including its authentication tag.
-pub const MAX_ENCRYPTED_SNAPSHOT_BYTES: usize = MAX_IMPORT_BYTES + HEADER_LEN + TAG_LEN;
+pub const MAX_ENCRYPTED_SNAPSHOT_BYTES: usize = crate::bundle::MAX_BUNDLE_BYTES + HEADER_LEN + TAG_LEN;
 
 /// Encrypt an explicitly exported memory snapshot using the desktop .memory format.
 pub fn encrypt_memory(memory: &MemoryStore, passphrase: &str) -> Result<(Uuid, Vec<u8>), String> {
@@ -280,7 +287,7 @@ fn encrypt_data(
     data: &[u8],
     passphrase: &str,
 ) -> Result<Vec<u8>, String> {
-    if data.len() > MAX_IMPORT_BYTES {
+    if data.len() > crate::bundle::MAX_BUNDLE_BYTES {
         return Err("snapshot exceeds size limit".into());
     }
     validate_passphrase(passphrase)?;
