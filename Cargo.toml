@@ -2,5 +2,11 @@
 members = ["crates/chat-core", "crates/chat-local", "crates/chat-providers", "crates/chat-desktop", "crates/chat-android", "crates/chat-budget", "crates/chat-byok-budget", "crates/chat-auth", "crates/chat-web", "crates/chat-server", "crates/chat-store", "crates/chat-client", "crates/chat-markdown"]
 resolver = "2"
 
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+
 [patch.crates-io]
 iced_winit = { path = "vendor/iced_winit" }
