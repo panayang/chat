@@ -1,0 +1,22 @@
+# Development only. Values are examples, not verified prices or safe cost bounds.
+# Route names must refer to chat routes in models.example.toml.
+# Keep API keys in the named environment variables, never in this file.
+# On Unix a usage may instead specify key_file = "/absolute/path/to/key";
+# use an owner-only regular file owned by the service account (e.g. mode 0600).
+# Choose exactly one of key_env and key_file for each usage.
+[usages.conversation]
+key_env = "CHAT_OPENAI_KEY"
+max_microusd = 500000
+max_output_tokens = 2048
+
+[usages.memory_summary]
+key_env = "CHAT_DEEPSEEK_KEY"
+max_microusd = 500000
+max_output_tokens = 1024
+
+# Optional speech-to-text route; catalog routes.transcription selects the
+# configured OpenAI or DeepSeek ASR model. max_microusd is the operator's
+# verified upper bound per request. No text output limit applies.
+# [usages.transcription]
+# key_env = "CHAT_OPENAI_KEY"
+# max_microusd = 500000

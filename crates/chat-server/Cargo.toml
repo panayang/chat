@@ -1,0 +1,46 @@
+[package]
+name = "chat-server"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rustls = { version = "0.23.47", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+bytes = "1"
+http-body-util = "0.1"
+sha2 = "0.10"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+tower-http = { version = "0.6", features = ["fs"] }
+futures-util = "0.3"
+tokio-stream = "0.1"
+tower = { version = "0.5", features = ["util"] }
+axum = "0.8.9"
+base64 = "0.22"
+chat-budget = { path = "../chat-budget" }
+chat-auth = { path = "../chat-auth" }
+chat-providers = { path = "../chat-providers" }
+chat-core = { path = "../chat-core" }
+chat-local = { path = "../chat-local" }
+chat-store = { path = "../chat-store" }
+data-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio-rustls", "postgres"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "signal"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+zeroize = { version = "1", features = ["alloc"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+rcgen = "0.14.10"
+webauthn-authenticator-rs = { version = "0.5.5", features = ["softpasskey"] }
+chat-client = { path = "../chat-client" }

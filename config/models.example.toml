@@ -1,0 +1,382 @@
+# Capability metadata; native Responses and DeepSeek HTTP tool adapters are partial.
+# Reviewed 2026-12-03. No credentials or pricing in this file.
+
+[models.openai_astra]
+name = "GPT-6.2 Astra"
+provider = "openai"
+model_id = "gpt-6.2-astra"
+protocol = "openai_responses"
+capabilities = ["chat"]
+input = ["text", "image"]
+output = ["text"]
+documentation = "https://developers.openai.com/api/docs/models/gpt-6.2-astra"
+
+[models.openai_sol]
+name = "GPT-6.2 Sol"
+provider = "openai"
+model_id = "gpt-6.2-sol"
+protocol = "openai_responses"
+capabilities = ["chat"]
+input = ["text", "image"]
+output = ["text"]
+documentation = "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
+
+[models.openai_terra]
+name = "GPT-6.1 Terra"
+provider = "openai"
+model_id = "gpt-6.1-terra"
+protocol = "openai_responses"
+capabilities = ["chat"]
+input = ["text", "image"]
+output = ["text"]
+documentation = "https://developers.openai.com/api/docs/models/gpt-6.1-terra"
+
+[models.openai_luna]
+name = "GPT-6 Luna"
+provider = "openai"
+model_id = "gpt-6-luna"
+protocol = "openai_responses"
+capabilities = ["chat"]
+input = ["text", "image"]
+output = ["text"]
+documentation = "https://developers.openai.com/api/docs/models/gpt-6-luna"
+
+[models.gemini_4_carbon]
+name = "Gemini 4 Carbon"
+provider = "google"
+model_id = "gemini-4-carbon"
+protocol = "gemini_interactions"
+capabilities = ["chat"]
+input = ["text", "image", "audio", "document"]
+output = ["text"]
+documentation = "https://aistudio.google.com/docs/models/gemini-4-carbon"
+
+[models.gemini_4_neon]
+name = "Gemini 4 Neon"
+provider = "google"
+model_id = "gemini-4-neon"
+protocol = "gemini_interactions"
+capabilities = ["chat"]
+input = ["text", "image", "audio", "document"]
+output = ["text"]
+documentation = "https://aistudio.google.com/docs/models/gemini-4-neon"
+
+[models.gemini_4_hydrogen]
+name = "Gemini 4 Hydrogen"
+provider = "google"
+model_id = "gemini-4-hydrogen"
+protocol = "gemini_interactions"
+capabilities = ["chat"]
+input = ["text", "image", "audio", "document"]
+output = ["text"]
+documentation = "https://aistudio.google.com/docs/models/gemini-4-hydrogen"
+
+[models.gemini_nano_banana_21]
+name = "Nano Banana 2.1"
+provider = "google"
+model_id = "gemini-nano-banana-2.1"
+protocol = "gemini_images"
+capabilities = ["image_generation"]
+input = ["text", "image"]
+output = ["text", "image"]
+documentation = "https://aistudio.google.com/docs/models/gemini-nano-banana-2.1"
+
+[models.gemini_4_live]
+name = "Gemini 4 Live"
+provider = "google"
+model_id = "gemini-4-live"
+protocol = "gemini_live"
+capabilities = ["live"]
+input = ["text", "image", "audio"]
+output = ["text", "audio"]
+documentation = "https://aistudio.google.com/docs/models/gemini-4-live"
+
+[models.gemini_4_live_translate]
+name = "Gemini 4 Live Translate"
+provider = "google"
+model_id = "gemini-4-live-translate"
+protocol = "gemini_live_translate"
+capabilities = ["translation"]
+input = ["audio"]
+output = ["text", "audio"]
+documentation = "https://aistudio.google.com/docs/models/gemini-4-live-translate"
+
+[models.gemini_38_flash_tts]
+name = "Gemini 3.8 Flash TTS"
+provider = "google"
+model_id = "gemini-3.8-flash-tts"
+protocol = "gemini_tts"
+capabilities = ["tts"]
+input = ["text"]
+output = ["audio"]
+documentation = "https://aistudio.google.com/docs/models/gemini-3.8-flash-tts"
+
+[models.gemini_35_transcribe]
+name = "Gemini 3.5 Transcribe"
+provider = "google"
+model_id = "gemini-3.5-transcribe"
+protocol = "gemini_asr"
+capabilities = ["asr"]
+input = ["audio"]
+output = ["text"]
+documentation = "https://aistudio.google.com/docs/models/gemini-3.5-transcribe"
+
+[models.agnes_30_pro]
+name = "Agnes 3.0 Pro"
+provider = "agnes"
+model_id = "agnes-3.0-pro"
+protocol = "agnes_chat_completions"
+capabilities = ["chat"]
+input = ["text", "image"]
+output = ["text"]
+documentation = "https://agnes-ai.com/en/docs/agnes-30-pro"
+
+[models.agnes_30_flash]
+name = "Agnes 3.0 Flash"
+provider = "agnes"
+model_id = "agnes-3.0-flash"
+protocol = "agnes_chat_completions"
+capabilities = ["chat"]
+input = ["text", "image"]
+output = ["text"]
+documentation = "https://agnes-ai.com/en/docs/agnes-30-flash"
+
+[models.agnes_25_flash]
+name = "Agnes 2.5 Flash"
+provider = "agnes"
+model_id = "agnes-2.5-flash"
+protocol = "agnes_chat_completions"
+capabilities = ["chat"]
+input = ["text", "image"]
+output = ["text"]
+documentation = "https://github.com/AgnesAI-Labs/AgnesAI-Models/blob/main/MODEL_CATALOG.md"
+
+[models.agnes_20_flash]
+name = "Agnes 2.0 Flash"
+provider = "agnes"
+model_id = "agnes-2.0-flash"
+protocol = "agnes_chat_completions"
+capabilities = ["chat"]
+input = ["text", "image"]
+output = ["text"]
+documentation = "https://github.com/AgnesAI-Labs/AgnesAI-Models/blob/main/MODEL_CATALOG.md"
+
+[models.agnes_15_flash]
+name = "Agnes 1.5 Flash"
+provider = "agnes"
+model_id = "agnes-1.5-flash"
+protocol = "agnes_chat_completions"
+capabilities = ["chat"]
+input = ["text", "image"]
+output = ["text"]
+documentation = "https://github.com/AgnesAI-Labs/AgnesAI-Models/blob/main/MODEL_CATALOG.md"
+
+[models.agnes_image_25_flash]
+name = "Agnes Image 2.5 Flash"
+provider = "agnes"
+model_id = "agnes-image-2.5-flash"
+protocol = "agnes_images"
+capabilities = ["image_generation"]
+input = ["text", "image"]
+output = ["image"]
+documentation = "https://agnes-ai.com/en/docs/agnes-image-25-flash"
+
+[models.image_26_sunburst]
+name = "GPT-Image-2.6 Sunburst"
+provider = "openai"
+model_id = "gpt-image-2.6-sunburst"
+protocol = "openai_images"
+capabilities = ["image_generation"]
+input = ["text", "image"]
+output = ["image"]
+documentation = "https://developers.openai.com/api/docs/models/gpt-image-2.6-sunburst"
+
+[models.image_26_flare]
+name = "GPT-Image-2.6 Flare"
+provider = "openai"
+model_id = "gpt-image-2.6-flare"
+protocol = "openai_images"
+capabilities = ["image_generation"]
+input = ["text", "image"]
+output = ["image"]
+documentation = "https://developers.openai.com/api/docs/models/gpt-image-2.6-flare"
+
+[models.image_25_sunburst]
+name = "GPT-Image-2.5 Sunburst"
+provider = "openai"
+model_id = "gpt-image-2.5-sunburst"
+protocol = "openai_images"
+capabilities = ["image_generation"]
+input = ["text", "image"]
+output = ["image"]
+documentation = "https://developers.openai.com/api/docs/models/gpt-image-2.5-sunburst"
+
+[models.image_25_flare]
+name = "GPT-Image-2.5 Flare"
+provider = "openai"
+model_id = "gpt-image-2.5-flare"
+protocol = "openai_images"
+capabilities = ["image_generation"]
+input = ["text", "image"]
+output = ["image"]
+documentation = "https://developers.openai.com/api/docs/models/gpt-image-2.5-flare"
+
+[models.openai_live]
+name = "GPT-Live-1.1"
+provider = "openai"
+model_id = "gpt-live-1.1"
+protocol = "openai_live"
+capabilities = ["live"]
+input = ["text", "audio"]
+output = ["text", "audio"]
+documentation = "https://developers.openai.com/api/docs/models/gpt-live-1.1"
+
+[models.openai_realtime]
+name = "GPT-Realtime-2.1"
+provider = "openai"
+model_id = "gpt-realtime-2.1"
+protocol = "openai_realtime"
+capabilities = ["live"]
+input = ["text", "image", "audio"]
+output = ["text", "audio"]
+documentation = "https://developers.openai.com/api/docs/models/gpt-realtime-2.1"
+
+[models.openai_realtime_mini]
+name = "GPT-Realtime-2.1 mini"
+provider = "openai"
+model_id = "gpt-realtime-2.1-mini"
+protocol = "openai_realtime"
+capabilities = ["live"]
+input = ["text", "image", "audio"]
+output = ["text", "audio"]
+documentation = "https://developers.openai.com/api/docs/models/gpt-realtime-2.1-mini"
+
+[models.openai_translate]
+name = "GPT-Realtime-Translate"
+provider = "openai"
+model_id = "gpt-realtime-translate"
+protocol = "openai_realtime_translation"
+capabilities = ["translation"]
+input = ["audio"]
+output = ["text", "audio"]
+documentation = "https://developers.openai.com/api/docs/models/gpt-realtime-translate"
+
+[models.openai_transcribe]
+name = "GPT-Transcribe"
+provider = "openai"
+model_id = "gpt-transcribe"
+protocol = "openai_transcription"
+capabilities = ["asr"]
+input = ["text", "audio"]
+output = ["text"]
+documentation = "https://developers.openai.com/api/docs/models/gpt-transcribe"
+
+[models.openai_live_transcribe]
+name = "GPT-Live-Transcribe"
+provider = "openai"
+model_id = "gpt-live-transcribe"
+protocol = "openai_realtime_transcription"
+capabilities = ["asr"]
+input = ["text", "audio"]
+output = ["text"]
+documentation = "https://developers.openai.com/api/docs/models/gpt-live-transcribe"
+
+[models.openai_whisper]
+name = "GPT-Realtime-Whisper"
+provider = "openai"
+model_id = "gpt-realtime-whisper"
+protocol = "openai_realtime_transcription"
+capabilities = ["asr"]
+input = ["text", "audio"]
+output = ["text"]
+documentation = "https://developers.openai.com/api/docs/models/gpt-realtime-whisper"
+
+[models.deepseek_flash]
+name = "DeepSeek-V4.1-Flash-1017"
+provider = "deepseek"
+model_id = "deepseek-flash"
+protocol = "deepseek_responses"
+capabilities = ["chat"]
+input = ["text", "image"]
+output = ["text"]
+documentation = "https://api-docs.deepseek.com/quick_start/pricing/"
+
+[models.deepseek_search]
+name = "DeepSeek SEARCH"
+provider = "deepseek"
+kind = "tool"
+endpoint = "/v1/tools/search"
+protocol = "deepseek_search"
+capabilities = ["search"]
+input = ["text"]
+output = ["text"]
+documentation = "https://api-docs.deepseek.com/guides/search/"
+
+[models.deepseek_ocr]
+name = "DeepSeek OCR"
+provider = "deepseek"
+kind = "tool"
+endpoint = "/v1/tools/ocr"
+protocol = "deepseek_ocr"
+capabilities = ["ocr"]
+input = ["image", "document"]
+output = ["text"]
+documentation = "https://api-docs.deepseek.com/guides/ocr/"
+
+[models.deepseek_tts]
+name = "DeepSeek TTS"
+provider = "deepseek"
+kind = "tool"
+endpoint = "/v1/tools/tts"
+protocol = "deepseek_tts"
+capabilities = ["tts"]
+input = ["text"]
+output = ["audio"]
+documentation = "https://api-docs.deepseek.com/guides/tts/"
+
+[models.deepseek_asr]
+name = "DeepSeek ASR"
+provider = "deepseek"
+kind = "tool"
+endpoint = "/v1/tools/asr"
+protocol = "deepseek_asr"
+capabilities = ["asr"]
+input = ["audio"]
+output = ["text"]
+documentation = "https://api-docs.deepseek.com/guides/asr/"
+
+[routes.conversation]
+capability = "chat"
+model = "openai_astra"
+
+[routes.memory_summary]
+capability = "chat"
+model = "deepseek_flash"
+
+[routes.search]
+capability = "search"
+model = "deepseek_search"
+
+[routes.ocr]
+capability = "ocr"
+model = "deepseek_ocr"
+
+[routes.read_aloud]
+capability = "tts"
+model = "deepseek_tts"
+
+[routes.transcription]
+capability = "asr"
+model = "openai_transcribe"
+
+[routes.live_conversation]
+capability = "live"
+model = "openai_live"
+
+[routes.image_generation]
+capability = "image_generation"
+model = "image_26_sunburst"
+
+[routes.live_translation]
+capability = "translation"
+model = "openai_translate"

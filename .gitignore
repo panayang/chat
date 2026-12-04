@@ -1,0 +1,11 @@
+/target
+.env
+.local/
+*.key
+*.sqlite3
+*.sqlite3-*
+__pycache__/
+*.pyc
+
+/crates/chat-web/dist
+/crates/chat-web/.stage

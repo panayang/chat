@@ -1,0 +1,11 @@
+[package]
+name = "chat-markdown"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+latex2mathml = "0.2.3"
+roxmltree = "0.20"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+url = "2"
