@@ -8,6 +8,8 @@
 //! Each ceremony is bound to the digest of a 256-bit existing session token or
 //! password-stage challenge; the caller must still check its validity and expiry.
 use crate::{Error, digest, token};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgPool, Row};
 use std::{
     collections::HashMap,
     sync::Mutex,
@@ -21,6 +23,7 @@ use zeroize::Zeroizing;
 const MAX_CEREMONIES: usize = 1024;
 const MAX_KEYS: usize = 32;
 const TTL: Duration = Duration::from_secs(120);
+const TTL_SECONDS: i64 = 120;
 const DOMAIN: &[u8] = b"chat-passkey-ceremony-v1:";
 
 enum State {
@@ -30,6 +33,23 @@ enum State {
         keys: Vec<Passkey>,
     },
 }
+
+#[derive(Serialize, Deserialize)]
+enum PersistedKind {
+    Registration(PasskeyRegistration),
+    Authentication {
+        state: PasskeyAuthentication,
+        keys: Vec<Passkey>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedCeremony {
+    binding: [u8; 32],
+    handle_digest: [u8; 32],
+    kind: PersistedKind,
+}
+
 struct Entry {
     account: Uuid,
     binding: [u8; 32],
@@ -40,6 +60,7 @@ struct Entry {
 pub struct PasskeyCeremonies {
     webauthn: Webauthn,
     pending: Mutex<HashMap<[u8; 32], Entry>>,
+    pool: Option<PgPool>,
 }
 impl PasskeyCeremonies {
     /// Accept an exact HTTPS origin for the exact RP hostname. This deliberately
@@ -63,7 +84,18 @@ impl PasskeyCeremonies {
         Ok(Self {
             webauthn,
             pending: Mutex::new(HashMap::new()),
+            pool: None,
         })
+    }
+
+    /// Attach an optional PostgreSQL pool for persisted ceremony storage.
+    pub fn with_pool(mut self, pool: PgPool) -> Self {
+        self.pool = Some(pool);
+        self
+    }
+
+    pub fn pool(&self) -> Option<&PgPool> {
+        self.pool.as_ref()
     }
     fn insert(
         &self,
@@ -127,14 +159,12 @@ impl PasskeyCeremonies {
             .ok_or(Error::InvalidCredentials)?
             .state)
     }
-    /// Caller must first verify that the user is authorized to add a credential.
-    pub fn start_registration(
+    fn prepare_registration(
         &self,
         account: Uuid,
-        authorization: &str,
         name: &str,
         existing: &[Passkey],
-    ) -> Result<(CreationChallengeResponse, Zeroizing<String>), Error> {
+    ) -> Result<(CreationChallengeResponse, PasskeyRegistration), Error> {
         if name.is_empty()
             || name.len() > 128
             || name.chars().any(char::is_control)
@@ -143,10 +173,261 @@ impl PasskeyCeremonies {
             return Err(Error::InvalidInput);
         }
         let excluded = existing.iter().map(|key| key.cred_id().clone()).collect();
-        let (options, state) = self
-            .webauthn
+        self.webauthn
             .start_passkey_registration(account, name, name, Some(excluded))
+            .map_err(|_| Error::Crypto)
+    }
+
+    fn prepare_authentication(
+        &self,
+        keys: &[Passkey],
+    ) -> Result<(RequestChallengeResponse, PasskeyAuthentication), Error> {
+        if keys.is_empty() || keys.len() > MAX_KEYS {
+            return Err(Error::InvalidCredentials);
+        }
+        self.webauthn
+            .start_passkey_authentication(keys)
+            .map_err(|_| Error::Crypto)
+    }
+
+    fn complete_authentication(
+        &self,
+        state: &PasskeyAuthentication,
+        keys: Vec<Passkey>,
+        response: &PublicKeyCredential,
+    ) -> Result<(AuthenticationResult, Passkey), Error> {
+        let result = self
+            .webauthn
+            .finish_passkey_authentication(response, state)
+            .map_err(|_| Error::InvalidCredentials)?;
+        let key = keys
+            .into_iter()
+            .find(|key| key.cred_id() == result.cred_id())
+            .ok_or(Error::InvalidCredentials)?;
+        Ok((result, key))
+    }
+
+    fn ceremony_id_from_handle(handle: &str) -> Result<(Uuid, [u8; 32]), Error> {
+        let handle_digest = digest(DOMAIN, handle)?;
+        let id_bytes: [u8; 16] = handle_digest[..16]
+            .try_into()
             .map_err(|_| Error::Crypto)?;
+        Ok((Uuid::from_bytes(id_bytes), handle_digest))
+    }
+
+    fn valid_purpose(purpose: &str) -> bool {
+        !purpose.trim().is_empty() && purpose.len() <= 64 && !purpose.chars().any(char::is_control)
+    }
+
+    async fn insert_pg(
+        &self,
+        pool: &PgPool,
+        account: Uuid,
+        authorization: &str,
+        purpose: &str,
+        kind: PersistedKind,
+    ) -> Result<Zeroizing<String>, Error> {
+        if !Self::valid_purpose(purpose) {
+            return Err(Error::InvalidInput);
+        }
+        let binding = digest(b"chat-passkey-binding-v1:", authorization)
+            .map_err(|_| Error::InvalidCredentials)?;
+        let value = token()?;
+        let (id, handle_digest) = Self::ceremony_id_from_handle(&value)?;
+        let payload = PersistedCeremony {
+            binding,
+            handle_digest,
+            kind,
+        };
+        let challenge_json = serde_json::to_string(&payload).map_err(|_| Error::Crypto)?;
+        let mut tx = pool.begin().await.map_err(|_| Error::Database)?;
+        sqlx::query("DELETE FROM auth_webauthn_ceremonies WHERE expires_at <= clock_timestamp()")
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| Error::Database)?;
+        sqlx::query(
+            "INSERT INTO auth_webauthn_ceremonies (id, user_id, purpose, challenge_json, expires_at)
+             VALUES ($1, $2, $3, $4, clock_timestamp() + $5 * interval '1 second')",
+        )
+        .bind(id)
+        .bind(account)
+        .bind(purpose)
+        .bind(challenge_json)
+        .bind(TTL_SECONDS)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| Error::Database)?;
+        tx.commit().await.map_err(|_| Error::Database)?;
+        Ok(value)
+    }
+
+    async fn take_pg(
+        &self,
+        pool: &PgPool,
+        account: Uuid,
+        authorization: &str,
+        purpose: &str,
+        handle: &str,
+    ) -> Result<PersistedKind, Error> {
+        if !Self::valid_purpose(purpose) {
+            return Err(Error::InvalidInput);
+        }
+        let (id, handle_digest) =
+            Self::ceremony_id_from_handle(handle).map_err(|_| Error::InvalidCredentials)?;
+        let binding = digest(b"chat-passkey-binding-v1:", authorization)
+            .map_err(|_| Error::InvalidCredentials)?;
+        let mut tx = pool.begin().await.map_err(|_| Error::Database)?;
+        let row = sqlx::query(
+            "SELECT user_id, purpose, challenge_json, (expires_at > clock_timestamp()) AS valid
+             FROM auth_webauthn_ceremonies
+             WHERE id = $1
+             FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| Error::Database)?
+        .ok_or(Error::InvalidCredentials)?;
+        let valid: bool = row.get("valid");
+        if !valid {
+            sqlx::query("DELETE FROM auth_webauthn_ceremonies WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| Error::Database)?;
+            tx.commit().await.map_err(|_| Error::Database)?;
+            return Err(Error::InvalidCredentials);
+        }
+        let row_user: Option<Uuid> = row.get("user_id");
+        let row_purpose: String = row.get("purpose");
+        let challenge_json: String = row.get("challenge_json");
+        let payload: PersistedCeremony =
+            serde_json::from_str(&challenge_json).map_err(|_| Error::Crypto)?;
+        if row_user != Some(account)
+            || row_purpose != purpose
+            || !bool::from(payload.binding.ct_eq(&binding))
+            || !bool::from(payload.handle_digest.ct_eq(&handle_digest))
+        {
+            return Err(Error::InvalidCredentials);
+        }
+        let deleted = sqlx::query("DELETE FROM auth_webauthn_ceremonies WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| Error::Database)?
+            .rows_affected();
+        if deleted != 1 {
+            return Err(Error::InvalidCredentials);
+        }
+        tx.commit().await.map_err(|_| Error::Database)?;
+        Ok(payload.kind)
+    }
+
+    /// Delete expired persisted ceremonies from PostgreSQL.
+    pub async fn prune_expired_pg(pool: &PgPool) -> Result<u64, Error> {
+        let deleted = sqlx::query("DELETE FROM auth_webauthn_ceremonies WHERE expires_at <= clock_timestamp()")
+            .execute(pool)
+            .await
+            .map_err(|_| Error::Database)?
+            .rows_affected();
+        Ok(deleted)
+    }
+
+    /// PostgreSQL-persisted variant of `start_registration`.
+    pub async fn start_registration_pg(
+        &self,
+        pool: &PgPool,
+        account: Uuid,
+        authorization: &str,
+        purpose: &str,
+        name: &str,
+        existing: &[Passkey],
+    ) -> Result<(CreationChallengeResponse, Zeroizing<String>), Error> {
+        let (options, state) = self.prepare_registration(account, name, existing)?;
+        let handle = self
+            .insert_pg(
+                pool,
+                account,
+                authorization,
+                purpose,
+                PersistedKind::Registration(state),
+            )
+            .await?;
+        Ok((options, handle))
+    }
+
+    /// PostgreSQL-persisted variant of `finish_registration`.
+    pub async fn finish_registration_pg(
+        &self,
+        pool: &PgPool,
+        account: Uuid,
+        authorization: &str,
+        purpose: &str,
+        handle: &str,
+        response: &RegisterPublicKeyCredential,
+    ) -> Result<Passkey, Error> {
+        let PersistedKind::Registration(state) =
+            self.take_pg(pool, account, authorization, purpose, handle).await?
+        else {
+            return Err(Error::InvalidCredentials);
+        };
+        self.webauthn
+            .finish_passkey_registration(response, &state)
+            .map_err(|_| Error::InvalidCredentials)
+    }
+
+    /// PostgreSQL-persisted variant of `start_authentication`.
+    pub async fn start_authentication_pg(
+        &self,
+        pool: &PgPool,
+        account: Uuid,
+        authorization: &str,
+        purpose: &str,
+        keys: &[Passkey],
+    ) -> Result<(RequestChallengeResponse, Zeroizing<String>), Error> {
+        let (options, state) = self.prepare_authentication(keys)?;
+        let handle = self
+            .insert_pg(
+                pool,
+                account,
+                authorization,
+                purpose,
+                PersistedKind::Authentication {
+                    state,
+                    keys: keys.to_vec(),
+                },
+            )
+            .await?;
+        Ok((options, handle))
+    }
+
+    /// PostgreSQL-persisted variant of `finish_authentication`.
+    pub async fn finish_authentication_pg(
+        &self,
+        pool: &PgPool,
+        account: Uuid,
+        authorization: &str,
+        purpose: &str,
+        handle: &str,
+        response: &PublicKeyCredential,
+    ) -> Result<(AuthenticationResult, Passkey), Error> {
+        let PersistedKind::Authentication { state, keys } =
+            self.take_pg(pool, account, authorization, purpose, handle).await?
+        else {
+            return Err(Error::InvalidCredentials);
+        };
+        self.complete_authentication(&state, keys, response)
+    }
+
+    /// Caller must first verify that the user is authorized to add a credential.
+    pub fn start_registration(
+        &self,
+        account: Uuid,
+        authorization: &str,
+        name: &str,
+        existing: &[Passkey],
+    ) -> Result<(CreationChallengeResponse, Zeroizing<String>), Error> {
+        let (options, state) = self.prepare_registration(account, name, existing)?;
         Ok((
             options,
             self.insert(account, authorization, State::Registration(state))?,
@@ -176,13 +457,7 @@ impl PasskeyCeremonies {
         authorization: &str,
         keys: &[Passkey],
     ) -> Result<(RequestChallengeResponse, Zeroizing<String>), Error> {
-        if keys.is_empty() || keys.len() > MAX_KEYS {
-            return Err(Error::InvalidCredentials);
-        }
-        let (options, state) = self
-            .webauthn
-            .start_passkey_authentication(keys)
-            .map_err(|_| Error::Crypto)?;
+        let (options, state) = self.prepare_authentication(keys)?;
         Ok((
             options,
             self.insert(
@@ -209,15 +484,7 @@ impl PasskeyCeremonies {
         else {
             return Err(Error::InvalidCredentials);
         };
-        let result = self
-            .webauthn
-            .finish_passkey_authentication(response, &state)
-            .map_err(|_| Error::InvalidCredentials)?;
-        let key = keys
-            .into_iter()
-            .find(|key| key.cred_id() == result.cred_id())
-            .ok_or(Error::InvalidCredentials)?;
-        Ok((result, key))
+        self.complete_authentication(&state, keys, response)
     }
 }
 
@@ -403,5 +670,67 @@ mod tests {
             PasskeyCeremonies::new("chat.apich.org", "https://chat.apich.org?query=1").is_err()
         );
         assert!(PasskeyCeremonies::new("chat.apich.org", "https://chat.apich.org").is_ok());
+    }
+
+    #[test]
+    fn persisted_ceremony_json_roundtrip_verifies_passkey() {
+        let service = PasskeyCeremonies::new("chat.apich.org", "https://chat.apich.org").unwrap();
+        let origin = Url::parse("https://chat.apich.org").unwrap();
+        let account = Uuid::new_v4();
+        let session = token().unwrap();
+        let binding = digest(b"chat-passkey-binding-v1:", &session).unwrap();
+        let handle = token().unwrap();
+        let (id_a, handle_digest) = PasskeyCeremonies::ceremony_id_from_handle(&handle).unwrap();
+        let (id_b, _) = PasskeyCeremonies::ceremony_id_from_handle(&handle).unwrap();
+        assert_eq!(id_a, id_b);
+        assert!(PasskeyCeremonies::valid_purpose("registration"));
+        assert!(!PasskeyCeremonies::valid_purpose(""));
+        assert!(!PasskeyCeremonies::valid_purpose("bad\npurpose"));
+
+        let (options, state) = service
+            .prepare_registration(account, "test-user", &[])
+            .unwrap();
+        let json = serde_json::to_string(&PersistedCeremony {
+            binding,
+            handle_digest,
+            kind: PersistedKind::Registration(state),
+        })
+        .unwrap();
+        let restored: PersistedCeremony = serde_json::from_str(&json).unwrap();
+        let PersistedKind::Registration(restored_state) = restored.kind else {
+            panic!("expected registration state");
+        };
+        let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+        let response = authenticator
+            .do_registration(origin.clone(), options)
+            .unwrap();
+        let passkey = service
+            .webauthn
+            .finish_passkey_registration(&response, &restored_state)
+            .unwrap();
+
+        let (auth_options, auth_state) = service
+            .prepare_authentication(std::slice::from_ref(&passkey))
+            .unwrap();
+        let auth_json = serde_json::to_string(&PersistedCeremony {
+            binding,
+            handle_digest,
+            kind: PersistedKind::Authentication {
+                state: auth_state,
+                keys: vec![passkey],
+            },
+        })
+        .unwrap();
+        let restored_auth: PersistedCeremony = serde_json::from_str(&auth_json).unwrap();
+        let PersistedKind::Authentication { state, keys } = restored_auth.kind else {
+            panic!("expected authentication state");
+        };
+        let auth_response = authenticator
+            .do_authentication(origin, auth_options)
+            .unwrap();
+        let (auth_result, _) = service
+            .complete_authentication(&state, keys, &auth_response)
+            .unwrap();
+        assert!(auth_result.user_verified());
     }
 }

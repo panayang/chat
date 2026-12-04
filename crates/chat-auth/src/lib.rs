@@ -26,6 +26,7 @@ const ENROLLMENT_ATTEMPTS: i32 = 5;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidInput,
+    UsernameTaken,
     InvalidCredentials,
     InvalidInvite,
     EnrollmentUnavailable,
@@ -35,12 +36,65 @@ pub enum Error {
     Database,
     Busy,
 }
+pub type AuthError = Error;
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{self:?}")
     }
 }
 impl std::error::Error for Error {}
+
+/// Validate a client-side device vault unlock PIN: 6-12 non-whitespace,
+/// non-control characters, rejecting all-identical or sequential digits.
+pub fn validate_pin(pin: &str) -> Result<(), Error> {
+    let char_count = pin.chars().count();
+    if !(6..=12).contains(&char_count)
+        || pin.len() > 48
+        || pin.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(Error::InvalidInput);
+    }
+    let mut chars = pin.chars();
+    let Some(first) = chars.next() else {
+        return Err(Error::InvalidInput);
+    };
+    if chars.all(|c| c == first) {
+        return Err(Error::InvalidInput);
+    }
+    let bytes = pin.as_bytes();
+    if bytes.iter().all(u8::is_ascii_digit) {
+        let mut inc_mod = true;
+        let mut dec_mod = true;
+        for pair in bytes.windows(2) {
+            let a = pair[0] - b'0';
+            let b = pair[1] - b'0';
+            if (b + 10 - a) % 10 != 1 {
+                inc_mod = false;
+            }
+            if (a + 10 - b) % 10 != 1 {
+                dec_mod = false;
+            }
+        }
+        if inc_mod || dec_mod {
+            return Err(Error::InvalidInput);
+        }
+    } else if bytes.iter().all(u8::is_ascii_alphanumeric) {
+        let mut inc = true;
+        let mut dec = true;
+        for pair in bytes.windows(2) {
+            if pair[1] != pair[0].wrapping_add(1) {
+                inc = false;
+            }
+            if pair[0] != pair[1].wrapping_add(1) {
+                dec = false;
+            }
+        }
+        if inc || dec {
+            return Err(Error::InvalidInput);
+        }
+    }
+    Ok(())
+}
 
 /// Minimum floor only; a deployment must also block known breached passwords.
 pub fn validate_password(password: &str) -> Result<(), Error> {
@@ -227,6 +281,14 @@ impl Registration {
             .execute(&self.pool)
             .await
             .map_err(|_| Error::Database)?;
+        sqlx::raw_sql(include_str!("../migrations/0002_piv.sql"))
+            .execute(&self.pool)
+            .await
+            .map_err(|_| Error::Database)?;
+        sqlx::raw_sql(include_str!("../migrations/0003_auth_extensions.sql"))
+            .execute(&self.pool)
+            .await
+            .map_err(|_| Error::Database)?;
         Ok(())
     }
     /// Local operator action only; do not expose this as a network admin API.
@@ -333,22 +395,25 @@ impl Registration {
             return Err(Error::InvalidInvite);
         }
         sqlx::query("INSERT INTO auth_users (id, username, password_hash, state, enrollment_digest, enrollment_expires_at) VALUES ($1,$2,$3,'pending_mfa',$4,clock_timestamp() + interval '10 minutes')")
-            .bind(user_id).bind(username).bind(password_hash).bind(enrollment_hash.as_slice()).execute(&mut *tx).await.map_err(|_| Error::Database)?;
+            .bind(user_id).bind(username).bind(password_hash).bind(enrollment_hash.as_slice()).execute(&mut *tx).await.map_err(|err| match &err {
+                sqlx::Error::Database(db)
+                    if db.code().as_deref() == Some("23505")
+                        && db.constraint() == Some("auth_users_username_key") =>
+                {
+                    Error::UsernameTaken
+                }
+                _ => Error::Database,
+            })?;
         tx.commit().await.map_err(|_| Error::Database)?;
         Ok(PendingAccount {
             user_id,
             enrollment_token,
         })
     }
-    /// Returns a fresh secret once. Only a holder of the enrollment bearer may
-    /// replace it; prior unconfirmed secrets stop working.
-    pub async fn start_totp(
+    fn generate_and_encrypt_totp(
         &self,
         user: Uuid,
-        enrollment_token: &str,
-    ) -> Result<Zeroizing<[u8; SECRET_SIZE]>, Error> {
-        let hash = digest(b"chat-enroll-v1:", enrollment_token)
-            .map_err(|_| Error::EnrollmentUnavailable)?;
+    ) -> Result<(Zeroizing<[u8; SECRET_SIZE]>, Vec<u8>), Error> {
         let mut secret = Zeroizing::new([0u8; SECRET_SIZE]);
         OsRng
             .try_fill_bytes(secret.as_mut())
@@ -370,6 +435,18 @@ impl Registration {
             .map_err(|_| Error::Crypto)?;
         let mut encoded = nonce.to_vec();
         encoded.extend_from_slice(&ciphertext);
+        Ok((secret, encoded))
+    }
+    /// Returns a fresh secret once. Only a holder of the enrollment bearer may
+    /// replace it; prior unconfirmed secrets stop working.
+    pub async fn start_totp(
+        &self,
+        user: Uuid,
+        enrollment_token: &str,
+    ) -> Result<Zeroizing<[u8; SECRET_SIZE]>, Error> {
+        let hash = digest(b"chat-enroll-v1:", enrollment_token)
+            .map_err(|_| Error::EnrollmentUnavailable)?;
+        let (secret, encoded) = self.generate_and_encrypt_totp(user)?;
         let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
         sqlx::query("SELECT id FROM auth_users WHERE id=$1 FOR UPDATE")
             .bind(user)
@@ -379,6 +456,43 @@ impl Registration {
         let count = sqlx::query("UPDATE auth_users SET totp_ciphertext = $1 WHERE id = $2 AND state = 'pending_mfa' AND enrollment_digest = $3 AND enrollment_expires_at > clock_timestamp() AND enrollment_attempts < $4")
             .bind(encoded).bind(user).bind(hash.as_slice()).bind(ENROLLMENT_ATTEMPTS).execute(&mut *tx).await.map_err(|_| Error::Database)?.rows_affected();
         if count != 1 {
+            return Err(Error::EnrollmentUnavailable);
+        }
+        tx.commit().await.map_err(|_| Error::Database)?;
+        Ok(secret)
+    }
+    /// Enroll backup TOTP for an already-active account (such as a passkey-first
+    /// user) that does not yet have TOTP configured.
+    pub async fn enroll_totp_for_active_user(
+        &self,
+        session: &str,
+    ) -> Result<Zeroizing<[u8; SECRET_SIZE]>, Error> {
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
+        let (_, user) = self.lock_session_exclusive(&mut tx, session).await?;
+        let has_totp: bool = sqlx::query_scalar(
+            "SELECT totp_ciphertext IS NOT NULL FROM auth_users WHERE id = $1 AND state = 'active'",
+        )
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| Error::Database)?;
+        if has_totp {
+            return Err(Error::EnrollmentUnavailable);
+        }
+        let (secret, encoded) = self.generate_and_encrypt_totp(user)?;
+        let updated = sqlx::query(
+            "UPDATE auth_users
+             SET totp_ciphertext = $1,
+                 last_totp_counter = floor(extract(epoch from clock_timestamp()) / 30)::bigint - 2
+             WHERE id = $2 AND state = 'active' AND totp_ciphertext IS NULL",
+        )
+        .bind(encoded)
+        .bind(user)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| Error::Database)?
+        .rows_affected();
+        if updated != 1 {
             return Err(Error::EnrollmentUnavailable);
         }
         tx.commit().await.map_err(|_| Error::Database)?;
@@ -402,22 +516,7 @@ impl Registration {
             .bind(user).bind(hash.as_slice()).bind(ENROLLMENT_ATTEMPTS).fetch_optional(&mut *tx).await.map_err(|_| Error::Database)?.ok_or(Error::EnrollmentUnavailable)?;
         let encoded: Option<Vec<u8>> = row.get(0);
         let encoded = encoded.ok_or(Error::EnrollmentUnavailable)?;
-        if encoded.len() < NONCE_SIZE + 16 {
-            return Err(Error::Crypto);
-        }
-        let cipher = XChaCha20Poly1305::new_from_slice(self.encryption_key.as_ref())
-            .map_err(|_| Error::Crypto)?;
-        let secret = Zeroizing::new(
-            cipher
-                .decrypt(
-                    XNonce::from_slice(&encoded[..NONCE_SIZE]),
-                    Payload {
-                        msg: &encoded[NONCE_SIZE..],
-                        aad: user.as_bytes(),
-                    },
-                )
-                .map_err(|_| Error::Crypto)?,
-        );
+        let secret = decrypt_totp_secret(&self.encryption_key, user, &encoded)?;
         let now: i64 = row.get("unix_seconds");
         let counter = match verify_totp(
             &secret,
@@ -435,6 +534,89 @@ impl Registration {
         };
         sqlx::query("UPDATE auth_users SET state = 'active', enrollment_digest = NULL, enrollment_expires_at = NULL, last_totp_counter = $1 WHERE id = $2").bind(counter).bind(user).execute(&mut *tx).await.map_err(|_| Error::Database)?;
         tx.commit().await.map_err(|_| Error::Database)
+    }
+}
+
+pub(crate) fn decrypt_totp_secret(
+    encryption_key: &[u8; 32],
+    user: Uuid,
+    encoded: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    if encoded.len() < NONCE_SIZE + 16 {
+        return Err(Error::Crypto);
+    }
+    let cipher = XChaCha20Poly1305::new_from_slice(encryption_key).map_err(|_| Error::Crypto)?;
+    Ok(Zeroizing::new(
+        cipher
+            .decrypt(
+                XNonce::from_slice(&encoded[..NONCE_SIZE]),
+                Payload {
+                    msg: &encoded[NONCE_SIZE..],
+                    aad: user.as_bytes(),
+                },
+            )
+            .map_err(|_| Error::Crypto)?,
+    ))
+}
+
+/// Verify a fresh TOTP code for an active user while holding `auth_users FOR UPDATE`.
+/// Updates `last_totp_counter` on success or increments `mfa_attempts` on invalid code.
+pub(crate) async fn verify_fresh_totp_with_key(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    encryption_key: &[u8; 32],
+    user: Uuid,
+    code: &str,
+) -> Result<(), Error> {
+    const MFA_LIMIT: i32 = 5;
+    let row = sqlx::query(
+        "SELECT totp_ciphertext,last_totp_counter,mfa_attempts,mfa_window_start < clock_timestamp()-interval '15 minutes' AS expired, floor(extract(epoch from clock_timestamp()))::bigint AS unix_seconds FROM auth_users WHERE id=$1 AND state='active'",
+    )
+    .bind(user)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|_| Error::Database)?
+    .ok_or(Error::InvalidCredentials)?;
+    let expired: bool = row.get("expired");
+    let attempts: i32 = row.get("mfa_attempts");
+    if !expired && attempts >= MFA_LIMIT {
+        return Err(Error::InvalidCredentials);
+    }
+    let bytes: Option<Vec<u8>> = row.get("totp_ciphertext");
+    let Some(bytes) = bytes else {
+        return Err(Error::InvalidCredentials);
+    };
+    let secret = decrypt_totp_secret(encryption_key, user, &bytes)?;
+    let now: i64 = row.get("unix_seconds");
+    let last: Option<i64> = row.get("last_totp_counter");
+    match verify_totp(
+        &secret,
+        code,
+        u64::try_from(now).map_err(|_| Error::Crypto)?,
+        last,
+    ) {
+        Ok(counter) => {
+            sqlx::query(
+                "UPDATE auth_users SET last_totp_counter=$1,mfa_attempts=0,mfa_window_start=clock_timestamp() WHERE id=$2",
+            )
+            .bind(counter)
+            .bind(user)
+            .execute(&mut **tx)
+            .await
+            .map_err(|_| Error::Database)?;
+            Ok(())
+        }
+        Err(Error::InvalidCode) => {
+            sqlx::query(
+                "UPDATE auth_users SET mfa_attempts=CASE WHEN $2 THEN 1 ELSE mfa_attempts+1 END,mfa_window_start=CASE WHEN $2 THEN clock_timestamp() ELSE mfa_window_start END WHERE id=$1",
+            )
+            .bind(user)
+            .bind(expired)
+            .execute(&mut **tx)
+            .await
+            .map_err(|_| Error::Database)?;
+            Err(Error::InvalidCode)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -518,6 +700,42 @@ mod tests {
         );
         drop(permits);
         assert!(auth.try_hash_slot().is_ok());
+    }
+
+    #[test]
+    fn validate_pin_enforces_length_chars_identical_and_sequential_rules() {
+        for bad in [
+            "",
+            "12345",
+            "1234567890123",
+            "000000",
+            "111111111111",
+            "aaaaaa",
+            "123456",
+            "012345",
+            "654321",
+            "987654",
+            "789012",
+            "210987",
+            "0123456789",
+            "abcdef",
+            "fedcba",
+            "123 456",
+            "123\t456",
+            "123\n456",
+            "123\x00456",
+        ] {
+            assert_eq!(validate_pin(bad), Err(Error::InvalidInput), "bad pin: {bad:?}");
+        }
+        for good in [
+            "482913",
+            "112358",
+            "948271048291",
+            "a9#kP2",
+            "7x!Q92mZ",
+        ] {
+            assert_eq!(validate_pin(good), Ok(()), "good pin: {good:?}");
+        }
     }
 }
 

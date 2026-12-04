@@ -150,12 +150,15 @@ impl CreateRequest {
 }
 /// Whether this adapter can submit a text-to-image request for this catalog entry.
 pub fn supports_model(model: &Model) -> bool {
-    model.provider == "openai"
-        && model.protocol == "openai_images"
-        && !model.model_id.trim().is_empty()
+    model.protocol == "openai_images"
+        && crate::valid_model_id(&model.model_id)
         && model.capabilities.contains(&Capability::ImageGeneration)
         && model.input.contains(&Modality::Text)
         && model.output.contains(&Modality::Image)
+        && model
+            .base_url
+            .as_deref()
+            .is_none_or(crate::valid_https_base_url)
 }
 
 /// A source image for an edit. URLs are fetched by OpenAI and therefore reveal
@@ -339,18 +342,421 @@ fn decode_image(encoded: &str, format: Format) -> Result<Vec<u8>, Error> {
     if data.is_empty() || data.len() > MAX_IMAGE {
         return Err(Error::InvalidResponse);
     }
-    let signature_valid = match format {
-        Format::Png => data.starts_with(b"\x89PNG\r\n\x1a\n"),
-        Format::Jpeg => data.starts_with(b"\xff\xd8\xff"),
-        Format::Webp => data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP",
-        Format::Gif => data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a"),
-        // SVG is never safe to render without a separate sanitizer.
-        Format::Svg => std::str::from_utf8(&data).is_ok(),
-    };
-    if !signature_valid {
+    match format {
+        Format::Png => {
+            if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return Err(Error::InvalidResponse);
+            }
+            Ok(data)
+        }
+        Format::Jpeg => {
+            if !data.starts_with(b"\xff\xd8\xff") {
+                return Err(Error::InvalidResponse);
+            }
+            Ok(data)
+        }
+        Format::Webp => {
+            if data.len() < 12 || !data.starts_with(b"RIFF") || &data[8..12] != b"WEBP" {
+                return Err(Error::InvalidResponse);
+            }
+            Ok(data)
+        }
+        Format::Gif => {
+            if !(data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
+                return Err(Error::InvalidResponse);
+            }
+            Ok(data)
+        }
+        Format::Svg => sanitize_svg(&data),
+    }
+}
+
+/// Strict `roxmltree`-based SVG sanitizer with element & attribute allowlists.
+/// Strips scripts, event handlers, foreignObject, SMIL animation, external URLs,
+/// CSS injection vectors, and rejects DTD/ENTITY declarations.
+pub fn sanitize_svg(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE {
         return Err(Error::InvalidResponse);
     }
-    Ok(data)
+    let source = std::str::from_utf8(bytes).map_err(|_| Error::InvalidResponse)?;
+    let lower = source.to_ascii_lowercase();
+    if lower.contains("<!doctype")
+        || lower.contains("<!entity")
+        || lower.contains("<?xml-stylesheet")
+    {
+        return Err(Error::InvalidResponse);
+    }
+    let doc = roxmltree::Document::parse_with_options(
+        source,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 4096,
+        },
+    )
+    .map_err(|_| Error::InvalidResponse)?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "svg" {
+        return Err(Error::InvalidResponse);
+    }
+    if let Some(ns) = root.tag_name().namespace()
+        && ns != "http://www.w3.org/2000/svg"
+    {
+        return Err(Error::InvalidResponse);
+    }
+    let mut out = String::new();
+    let mut nodes = 0usize;
+    sanitize_svg_node(root, 0, &mut nodes, &mut out, true)?;
+    if out.len() > MAX_IMAGE {
+        return Err(Error::ResponseTooLarge);
+    }
+    Ok(out.into_bytes())
+}
+
+fn is_allowed_svg_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "svg"
+            | "g"
+            | "defs"
+            | "symbol"
+            | "title"
+            | "desc"
+            | "path"
+            | "rect"
+            | "circle"
+            | "ellipse"
+            | "line"
+            | "polyline"
+            | "polygon"
+            | "text"
+            | "tspan"
+            | "textPath"
+            | "linearGradient"
+            | "radialGradient"
+            | "stop"
+            | "pattern"
+            | "clipPath"
+            | "mask"
+            | "filter"
+            | "feBlend"
+            | "feColorMatrix"
+            | "feComponentTransfer"
+            | "feComposite"
+            | "feConvolveMatrix"
+            | "feDiffuseLighting"
+            | "feDisplacementMap"
+            | "feDistantLight"
+            | "feDropShadow"
+            | "feFlood"
+            | "feFuncA"
+            | "feFuncB"
+            | "feFuncG"
+            | "feFuncR"
+            | "feGaussianBlur"
+            | "feMerge"
+            | "feMergeNode"
+            | "feMorphology"
+            | "feOffset"
+            | "fePointLight"
+            | "feSpecularLighting"
+            | "feSpotLight"
+            | "feTile"
+            | "feTurbulence"
+            | "marker"
+            | "use"
+    )
+}
+
+fn is_safe_fragment_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn is_safe_svg_attr(tag: &str, name: &str, value: &str) -> bool {
+    let lower_name = name.to_ascii_lowercase();
+    if lower_name.starts_with("on") || value.len() > 256 * 1024 || value.contains('\0') {
+        return false;
+    }
+    if matches!(lower_name.as_str(), "href" | "xlink:href") {
+        if !matches!(
+            tag,
+            "use" | "linearGradient" | "radialGradient" | "pattern" | "textPath"
+        ) {
+            return false;
+        }
+        return value
+            .strip_prefix('#')
+            .is_some_and(is_safe_fragment_id);
+    }
+    if lower_name == "style" {
+        let lower_val = value.to_ascii_lowercase();
+        return !lower_val.contains("url(")
+            && !lower_val.contains('@')
+            && !lower_val.contains("expression")
+            && !lower_val.contains("javascript:")
+            && !lower_val.contains("vbscript:")
+            && !lower_val.contains("data:")
+            && !lower_val.contains("behavior")
+            && !lower_val.contains("-moz-binding")
+            && !lower_val.contains('\\')
+            && !lower_val.contains("/*");
+    }
+    if matches!(
+        lower_name.as_str(),
+        "fill"
+            | "stroke"
+            | "clip-path"
+            | "mask"
+            | "filter"
+            | "marker-start"
+            | "marker-mid"
+            | "marker-end"
+    ) {
+        let trimmed = value.trim();
+        let lower_val = trimmed.to_ascii_lowercase();
+        if lower_val.contains("url(") {
+            return trimmed
+                .strip_prefix("url(#")
+                .or_else(|| trimmed.strip_prefix("URL(#"))
+                .and_then(|rest| rest.strip_suffix(')'))
+                .is_some_and(is_safe_fragment_id);
+        }
+        return !lower_val.contains("javascript:") && !lower_val.contains("expression(");
+    }
+    matches!(
+        name,
+        "id" | "class"
+            | "style"
+            | "viewBox"
+            | "width"
+            | "height"
+            | "x"
+            | "y"
+            | "x1"
+            | "y1"
+            | "x2"
+            | "y2"
+            | "cx"
+            | "cy"
+            | "r"
+            | "rx"
+            | "ry"
+            | "dx"
+            | "dy"
+            | "d"
+            | "points"
+            | "transform"
+            | "gradientTransform"
+            | "patternTransform"
+            | "gradientUnits"
+            | "patternUnits"
+            | "patternContentUnits"
+            | "spreadMethod"
+            | "offset"
+            | "stop-color"
+            | "stop-opacity"
+            | "fill"
+            | "fill-opacity"
+            | "fill-rule"
+            | "stroke"
+            | "stroke-width"
+            | "stroke-linecap"
+            | "stroke-linejoin"
+            | "stroke-miterlimit"
+            | "stroke-dasharray"
+            | "stroke-dashoffset"
+            | "stroke-opacity"
+            | "opacity"
+            | "color"
+            | "display"
+            | "visibility"
+            | "overflow"
+            | "clip-rule"
+            | "clip-path"
+            | "mask"
+            | "filter"
+            | "marker-start"
+            | "marker-mid"
+            | "marker-end"
+            | "markerWidth"
+            | "markerHeight"
+            | "refX"
+            | "refY"
+            | "orient"
+            | "markerUnits"
+            | "preserveAspectRatio"
+            | "version"
+            | "font-family"
+            | "font-size"
+            | "font-weight"
+            | "font-style"
+            | "text-anchor"
+            | "dominant-baseline"
+            | "alignment-baseline"
+            | "letter-spacing"
+            | "word-spacing"
+            | "text-decoration"
+            | "startOffset"
+            | "method"
+            | "spacing"
+            | "in"
+            | "in2"
+            | "result"
+            | "mode"
+            | "type"
+            | "values"
+            | "stdDeviation"
+            | "edgeMode"
+            | "operator"
+            | "k1"
+            | "k2"
+            | "k3"
+            | "k4"
+            | "scale"
+            | "xChannelSelector"
+            | "yChannelSelector"
+            | "flood-color"
+            | "flood-opacity"
+            | "lighting-color"
+            | "surfaceScale"
+            | "specularConstant"
+            | "specularExponent"
+            | "diffuseConstant"
+            | "kernelMatrix"
+            | "order"
+            | "divisor"
+            | "bias"
+            | "targetX"
+            | "targetY"
+            | "kernelUnitLength"
+            | "preserveAlpha"
+            | "baseFrequency"
+            | "numOctaves"
+            | "seed"
+            | "stitchTiles"
+            | "azimuth"
+            | "elevation"
+            | "pointsAtX"
+            | "pointsAtY"
+            | "pointsAtZ"
+            | "limitingConeAngle"
+            | "radius"
+            | "filterUnits"
+            | "primitiveUnits"
+            | "space"
+            | "lang"
+    )
+}
+
+fn push_xml_escaped(out: &mut String, text: &str, is_attr: bool) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if is_attr => out.push_str("&quot;"),
+            '\'' if is_attr => out.push_str("&apos;"),
+            c if c.is_control() && !matches!(c, '\n' | '\r' | '\t') => {}
+            c => out.push(c),
+        }
+    }
+}
+
+fn sanitize_svg_node(
+    node: roxmltree::Node<'_, '_>,
+    depth: usize,
+    nodes: &mut usize,
+    out: &mut String,
+    is_root: bool,
+) -> Result<(), Error> {
+    if depth > 64 {
+        return Err(Error::InvalidResponse);
+    }
+    *nodes = nodes.saturating_add(1);
+    if *nodes > 50_000 {
+        return Err(Error::ResponseTooLarge);
+    }
+    match node.node_type() {
+        roxmltree::NodeType::Element => {
+            let tag = node.tag_name().name();
+            if !is_allowed_svg_tag(tag) {
+                return Ok(());
+            }
+            if let Some(ns) = node.tag_name().namespace()
+                && ns != "http://www.w3.org/2000/svg"
+            {
+                return Ok(());
+            }
+            out.push('<');
+            out.push_str(tag);
+            if is_root {
+                out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+            }
+            let mut has_xlink = false;
+            let mut attrs = Vec::new();
+            for attr in node.attributes() {
+                let name = if attr.namespace() == Some("http://www.w3.org/1999/xlink") {
+                    if attr.name() == "href" {
+                        has_xlink = true;
+                        "xlink:href"
+                    } else {
+                        continue;
+                    }
+                } else if attr.namespace() == Some("http://www.w3.org/XML/1998/namespace") {
+                    if attr.name() == "space" {
+                        "xml:space"
+                    } else if attr.name() == "lang" {
+                        "xml:lang"
+                    } else {
+                        continue;
+                    }
+                } else if attr.namespace().is_some() {
+                    continue;
+                } else {
+                    attr.name()
+                };
+                let check_name = name
+                    .strip_prefix("xml:")
+                    .unwrap_or(name);
+                if is_safe_svg_attr(tag, check_name, attr.value()) {
+                    attrs.push((name, attr.value()));
+                }
+            }
+            if is_root && has_xlink {
+                out.push_str(" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
+            }
+            for (name, val) in attrs {
+                out.push(' ');
+                out.push_str(name);
+                out.push_str("=\"");
+                push_xml_escaped(out, val, true);
+                out.push('"');
+            }
+            let children_start = out.len() + 1;
+            out.push('>');
+            for child in node.children() {
+                sanitize_svg_node(child, depth + 1, nodes, out, false)?;
+            }
+            if out.len() == children_start {
+                out.pop();
+                out.push_str("/>");
+            } else {
+                out.push_str("</");
+                out.push_str(tag);
+                out.push('>');
+            }
+        }
+        roxmltree::NodeType::Text => {
+            if let Some(text) = node.text() {
+                push_xml_escaped(out, text, false);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -373,7 +779,7 @@ impl ImageClient {
         let client = reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(600))
+            .connect_timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|_| Error::Transport)?;
         let endpoint = url::Url::parse("https://api.openai.com/v1/images/generations")
@@ -394,6 +800,18 @@ impl ImageClient {
         self.client_request_id = Some(id);
         self
     }
+    fn resolve_url(&self, model: &Model, default_url: &url::Url, rel_path: &str) -> Result<url::Url, Error> {
+        if let Some(base_url) = model.base_url.as_deref() {
+            crate::resolve_endpoint_url(
+                Some(base_url),
+                "https://api.openai.com",
+                "/v1",
+                rel_path,
+            )
+        } else {
+            Ok(default_url.clone())
+        }
+    }
     /// A caller must obtain consent and enforce any required budget before invoking.
     /// Network failure or cancellation can still correspond to a billable request.
     pub async fn generate(
@@ -402,13 +820,15 @@ impl ImageClient {
         request: &CreateRequest,
     ) -> Result<Generated, Error> {
         let body = request.body(model)?;
-        self.post(&self.endpoint, body, request).await
+        let endpoint = self.resolve_url(model, &self.endpoint, "/images/generations")?;
+        self.post(&endpoint, body, request).await
     }
     /// Sends selected image content or references to OpenAI. Edits may be billed
     /// even when the network fails or the caller cancels; no budget is enforced.
     pub async fn edit(&self, model: &Model, request: &EditRequest) -> Result<Generated, Error> {
         let body = request.body(model)?;
-        self.post(&self.edit_endpoint, body, &request.options).await
+        let endpoint = self.resolve_url(model, &self.edit_endpoint, "/images/edits")?;
+        self.post(&endpoint, body, &request.options).await
     }
     /// Partial images are provisional and must not be persisted as final results.
     /// Cancellation or transport failure may still incur charges.
@@ -423,8 +843,8 @@ impl ImageClient {
         let mut body = request.body(model)?;
         body["stream"] = true.into();
         body["partial_images"] = partial_images.into();
-        self.post_stream(&self.endpoint, body, decoder, callback)
-            .await
+        let endpoint = self.resolve_url(model, &self.endpoint, "/images/generations")?;
+        self.post_stream(&endpoint, body, decoder, callback).await
     }
     pub async fn edit_stream(
         &self,
@@ -437,8 +857,8 @@ impl ImageClient {
         let mut body = request.body(model)?;
         body["stream"] = true.into();
         body["partial_images"] = partial_images.into();
-        self.post_stream(&self.edit_endpoint, body, decoder, callback)
-            .await
+        let endpoint = self.resolve_url(model, &self.edit_endpoint, "/images/edits")?;
+        self.post_stream(&endpoint, body, decoder, callback).await
     }
     async fn post_stream(
         &self,
@@ -460,7 +880,10 @@ impl ImageClient {
         if let Some(id) = self.client_request_id {
             builder = builder.header("X-Client-Request-Id", id.to_string());
         }
-        let response = builder.send().await.map_err(|_| Error::Transport)?;
+        let response = tokio::time::timeout(std::time::Duration::from_secs(60), builder.send())
+            .await
+            .map_err(|_| Error::Transport)?
+            .map_err(|_| Error::Transport)?;
         if !response.status().is_success() {
             return Err(Error::Http(response.status().as_u16()));
         }
@@ -474,7 +897,11 @@ impl ImageClient {
             return Err(Error::InvalidResponse);
         }
         let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
+        while let Some(chunk) =
+            tokio::time::timeout(std::time::Duration::from_secs(60), stream.next())
+                .await
+                .map_err(|_| Error::StreamInterrupted)?
+        {
             decoder.push(&chunk.map_err(|_| Error::Transport)?, callback)?;
         }
         decoder.finish()
@@ -493,6 +920,7 @@ impl ImageClient {
             .client
             .post(endpoint.clone())
             .header(reqwest::header::AUTHORIZATION, auth)
+            .timeout(std::time::Duration::from_secs(600))
             .json(&body);
         if let Some(id) = self.client_request_id {
             builder = builder.header("X-Client-Request-Id", id.to_string());
@@ -519,8 +947,7 @@ impl ImageClient {
         parse(&data, options)
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
-fn stream_decoder(
+pub(crate) fn stream_decoder(
     request: &CreateRequest,
     operation: Operation,
     partial_images: u8,
@@ -837,5 +1264,35 @@ mod tests {
                 .contains("authorization: bearer test-key")
         );
         assert!(text.contains("gpt-image-2.6-sunburst"));
+    }
+
+    #[test]
+    fn svg_sanitizer_strips_active_content_and_blocks_dtd() {
+        let dirty = br##"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)" viewBox="0 0 10 10"><script>alert(1)</script><foreignObject><div>hi</div></foreignObject><circle cx="5" cy="5" r="4" onclick="evil()" fill="url(#grad1)"/><use href="https://evil.test/x.svg#a"/><use href="#grad1"/></svg>"##;
+        let clean = String::from_utf8(sanitize_svg(dirty).unwrap()).unwrap();
+        assert!(!clean.contains("script"));
+        assert!(!clean.contains("foreignObject"));
+        assert!(!clean.contains("onload"));
+        assert!(!clean.contains("onclick"));
+        assert!(!clean.contains("evil.test"));
+        assert!(clean.contains("<circle"));
+        assert!(clean.contains("fill=\"url(#grad1)\""));
+        assert!(clean.contains("href=\"#grad1\""));
+
+        assert!(sanitize_svg(br#"<!DOCTYPE svg [<!ENTITY a "x">]><svg/>"#).is_err());
+        assert!(sanitize_svg(br#"<html><body>not svg</body></html>"#).is_err());
+
+        let mut req = request();
+        req.output_format = Format::Svg;
+        let body = serde_json::to_vec(&serde_json::json!({
+            "created": 1,
+            "data": [{"b64_json": STANDARD.encode(dirty)}],
+            "output_format": "svg"
+        }))
+        .unwrap();
+        let parsed = parse(&body, &req).unwrap();
+        let out = String::from_utf8(parsed.images[0].bytes.clone()).unwrap();
+        assert!(!out.contains("script"));
+        assert!(out.contains("<circle"));
     }
 }

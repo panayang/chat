@@ -20,13 +20,18 @@ pub fn parse_transcript(bytes: &[u8]) -> Result<Transcript, Error> {
     if bytes.len() > 1024 * 1024 {
         return Err(Error::ResponseTooLarge);
     }
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| Error::InvalidResponse)?;
+    if value.get("error").is_some_and(|error| !error.is_null()) {
+        return Err(Error::ProviderFailed);
+    }
     #[derive(serde::Deserialize)]
     struct Raw {
         request_id: String,
         text: String,
         duration_ms: u64,
     }
-    let raw: Raw = serde_json::from_slice(bytes).map_err(|_| Error::InvalidResponse)?;
+    let raw: Raw = serde_json::from_value(value).map_err(|_| Error::InvalidResponse)?;
     if raw.request_id.trim().is_empty() || raw.request_id.len() > 256 || raw.duration_ms > 120_000 {
         return Err(Error::InvalidResponse);
     }
@@ -34,6 +39,28 @@ pub fn parse_transcript(bytes: &[u8]) -> Result<Transcript, Error> {
         text: raw.text,
         duration_ms: raw.duration_ms,
     })
+}
+
+/// Detect common audio container formats by magic bytes for multipart/inline ASR uploads.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn detect_audio_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        Some("audio/wav")
+    } else if bytes.starts_with(b"OggS") {
+        Some("audio/ogg")
+    } else if bytes.starts_with(b"fLaC") {
+        Some("audio/flac")
+    } else if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+    {
+        Some("audio/mpeg")
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        Some("audio/mp4")
+    } else if bytes.starts_with(b"\x1A\x45\xDF\xA3") {
+        Some("audio/webm")
+    } else {
+        None
+    }
 }
 
 pub fn validate_asr(bytes: &[u8]) -> Result<Kind, Error> {
@@ -180,8 +207,11 @@ mod tests {
                 duration_ms: 120_000,
             }
         );
+        assert_eq!(
+            parse_transcript(br#"{"error":{"message":"failed"}}"#),
+            Err(Error::ProviderFailed)
+        );
         for invalid in [
-            &br#"{"error":{"message":"failed"}}"#[..],
             &br#"{"request_id":" ","text":"hello","duration_ms":1}"#[..],
             &br#"{"request_id":"x","text":"hello","duration_ms":120001}"#[..],
             &br#"{"request_id":"x","text":"hello"}"#[..],

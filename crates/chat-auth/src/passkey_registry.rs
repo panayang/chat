@@ -1,14 +1,10 @@
 //! Server-side passkey enrollment and second-factor login for existing accounts.
 //! No HTTP endpoints or client integration are exposed by this module yet.
 use crate::{
-    ENROLLMENT_ATTEMPTS, Error, NONCE_SIZE, Registration, digest, passkeys::PasskeyCeremonies,
-    sessions::SessionToken, token, verify_totp,
+    ENROLLMENT_ATTEMPTS, Error, Registration, digest, passkeys::PasskeyCeremonies,
+    sessions::SessionToken, token, verify_fresh_totp_with_key,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use chacha20poly1305::{
-    XChaCha20Poly1305, XNonce,
-    aead::{Aead, KeyInit, Payload},
-};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Row, Transaction};
 use std::sync::Arc;
@@ -490,83 +486,7 @@ impl PasskeyRegistry {
         tx: &mut Transaction<'_, Postgres>,
         session: &str,
     ) -> Result<(Uuid, Uuid), Error> {
-        let hash = digest(b"chat-session-v1:", session).map_err(|_| Error::InvalidCredentials)?;
-        let user: Option<Uuid> =
-            sqlx::query_scalar("SELECT user_id FROM auth_sessions WHERE digest=$1")
-                .bind(hash.as_slice())
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(|_| Error::Database)?;
-        let user = user.ok_or(Error::InvalidCredentials)?;
-        let active: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM auth_users WHERE id=$1 AND state='active' FOR UPDATE",
-        )
-        .bind(user)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|_| Error::Database)?;
-        if active.is_none() {
-            return Err(Error::InvalidCredentials);
-        }
-        let (session_id, actual_user) = self.auth.lock_session(tx, session).await?;
-        if user != actual_user {
-            return Err(Error::InvalidCredentials);
-        }
-        Ok((session_id, user))
-    }
-    // Caller holds the account row lock. Bad codes are recorded by the caller
-    // in the same transaction, including malformed and replayed codes.
-    async fn verify_fresh_totp(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        user: Uuid,
-        code: &str,
-    ) -> Result<(), Error> {
-        let row = sqlx::query("SELECT totp_ciphertext,last_totp_counter,mfa_attempts,mfa_window_start < clock_timestamp()-interval '15 minutes' AS expired, floor(extract(epoch from clock_timestamp()))::bigint AS unix_seconds FROM auth_users WHERE id=$1 AND state='active'")
-            .bind(user).fetch_one(&mut **tx).await.map_err(|_| Error::Database)?;
-        let expired: bool = row.get("expired");
-        let attempts: i32 = row.get("mfa_attempts");
-        if !expired && attempts >= MFA_ATTEMPTS {
-            return Err(Error::InvalidCredentials);
-        }
-        let bytes: Option<Vec<u8>> = row.get("totp_ciphertext");
-        let Some(bytes) = bytes else {
-            return Err(Error::InvalidCredentials);
-        };
-        if bytes.len() < NONCE_SIZE + 16 {
-            return Err(Error::Crypto);
-        }
-        let cipher = XChaCha20Poly1305::new_from_slice(self.auth.encryption_key.as_ref())
-            .map_err(|_| Error::Crypto)?;
-        let secret = Zeroizing::new(
-            cipher
-                .decrypt(
-                    XNonce::from_slice(&bytes[..NONCE_SIZE]),
-                    Payload {
-                        msg: &bytes[NONCE_SIZE..],
-                        aad: user.as_bytes(),
-                    },
-                )
-                .map_err(|_| Error::Crypto)?,
-        );
-        let now: i64 = row.get("unix_seconds");
-        let last: Option<i64> = row.get("last_totp_counter");
-        match verify_totp(
-            &secret,
-            code,
-            u64::try_from(now).map_err(|_| Error::Crypto)?,
-            last,
-        ) {
-            Ok(counter) => {
-                sqlx::query("UPDATE auth_users SET last_totp_counter=$1,mfa_attempts=0,mfa_window_start=clock_timestamp() WHERE id=$2").bind(counter).bind(user).execute(&mut **tx).await.map_err(|_| Error::Database)?;
-                Ok(())
-            }
-            Err(Error::InvalidCode) => {
-                sqlx::query("UPDATE auth_users SET mfa_attempts=CASE WHEN $2 THEN 1 ELSE mfa_attempts+1 END,mfa_window_start=CASE WHEN $2 THEN clock_timestamp() ELSE mfa_window_start END WHERE id=$1").bind(user).bind(expired).execute(&mut **tx).await.map_err(|_| Error::Database)?;
-                Err(Error::InvalidCode)
-            }
-            Err(error) => Err(error),
-        }
+        self.auth.lock_session_exclusive(tx, session).await
     }
     async fn step_up(
         &self,
@@ -574,7 +494,7 @@ impl PasskeyRegistry {
         user: Uuid,
         code: &str,
     ) -> Result<bool, Error> {
-        match self.verify_fresh_totp(tx, user, code).await {
+        match verify_fresh_totp_with_key(tx, &self.auth.encryption_key, user, code).await {
             Ok(()) => Ok(true),
             Err(Error::InvalidCode) => Ok(false),
             Err(error) => Err(error),

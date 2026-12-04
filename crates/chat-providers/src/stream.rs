@@ -1,9 +1,9 @@
 //! Bounded SSE framing and Responses semantic events.
-use crate::{Error, Response, parse_response};
+use crate::{Error, Response, memory_tools, parse_response_value};
 use serde_json::Value;
 
-const MAX_FRAME: usize = 2 * 1024 * 1024;
-const MAX_STREAM: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_FRAME: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_STREAM: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeltaKind {
@@ -11,38 +11,38 @@ pub enum DeltaKind {
     Refusal,
 }
 
-/// One decoder per response. Callbacks are provisional until a terminal event.
-pub(crate) struct Decoder {
+/// Shared byte-wise bounded SSE framer (`event:` / `data:` / CRLF / keepalives).
+pub(crate) struct SseParser {
     line: Vec<u8>,
     event: Option<String>,
     data: Vec<u8>,
     skip_lf: bool,
     total: usize,
-    terminal: bool,
+    max_stream: usize,
 }
 
-impl Decoder {
-    pub(crate) fn new() -> Self {
+impl SseParser {
+    pub(crate) fn new(max_stream: usize) -> Self {
         Self {
             line: Vec::new(),
             event: None,
             data: Vec::new(),
             skip_lf: false,
             total: 0,
-            terminal: false,
+            max_stream,
         }
     }
 
-    pub(crate) fn push(
+    pub(crate) fn push<T>(
         &mut self,
         input: &[u8],
-        callback: &mut impl FnMut(DeltaKind, &str),
-    ) -> Result<Option<Response>, Error> {
+        mut on_frame: impl FnMut(Option<&str>, &[u8]) -> Result<Option<T>, Error>,
+    ) -> Result<Option<T>, Error> {
         self.total = self
             .total
             .checked_add(input.len())
             .ok_or(Error::ResponseTooLarge)?;
-        if self.total > MAX_STREAM {
+        if self.total > self.max_stream {
             return Err(Error::ResponseTooLarge);
         }
         for &byte in input {
@@ -56,8 +56,8 @@ impl Decoder {
                 if byte == b'\r' {
                     self.skip_lf = true;
                 }
-                if let Some(response) = self.finish_line(callback)? {
-                    return Ok(Some(response));
+                if let Some(done) = self.finish_line(&mut on_frame)? {
+                    return Ok(Some(done));
                 }
             } else {
                 self.line.push(byte);
@@ -69,10 +69,10 @@ impl Decoder {
         Ok(None)
     }
 
-    fn finish_line(
+    fn finish_line<T>(
         &mut self,
-        callback: &mut impl FnMut(DeltaKind, &str),
-    ) -> Result<Option<Response>, Error> {
+        on_frame: &mut impl FnMut(Option<&str>, &[u8]) -> Result<Option<T>, Error>,
+    ) -> Result<Option<T>, Error> {
         if self.line.is_empty() {
             if self.data.is_empty() {
                 self.event = None;
@@ -80,66 +80,7 @@ impl Decoder {
             }
             let data = std::mem::take(&mut self.data);
             let event = self.event.take();
-            // Some Responses endpoints send a sentinel after the terminal event.
-            // It is never sufficient proof of successful completion.
-            if data == b"[DONE]" {
-                return Ok(None);
-            }
-            let value: Value = serde_json::from_slice(&data).map_err(|_| Error::InvalidResponse)?;
-            let kind = value
-                .get("type")
-                .and_then(Value::as_str)
-                .ok_or(Error::InvalidResponse)?;
-            if event
-                .as_deref()
-                .is_some_and(|name| name != kind && name != "message")
-            {
-                return Err(Error::InvalidResponse);
-            }
-            match kind {
-                "response.output_text.delta" | "response.refusal.delta" => {
-                    let delta = value
-                        .get("delta")
-                        .and_then(Value::as_str)
-                        .ok_or(Error::InvalidResponse)?;
-                    callback(
-                        if kind == "response.output_text.delta" {
-                            DeltaKind::Text
-                        } else {
-                            DeltaKind::Refusal
-                        },
-                        delta,
-                    );
-                }
-                "response.completed" | "response.incomplete" => {
-                    let response = value.get("response").ok_or(Error::InvalidResponse)?;
-                    let expected = if kind == "response.completed" {
-                        "completed"
-                    } else {
-                        "incomplete"
-                    };
-                    if response.get("status").and_then(Value::as_str) != Some(expected) {
-                        return Err(Error::InvalidResponse);
-                    }
-                    let result = parse_response(
-                        &serde_json::to_vec(response).map_err(|_| Error::InvalidResponse)?,
-                    )?;
-                    self.terminal = true;
-                    return Ok(Some(result));
-                }
-                "response.failed" | "error" => return Err(Error::ProviderFailed),
-                // Function/tool execution is not implemented. Do not silently drop it.
-                kind if kind.contains("function_call")
-                    || kind.contains("tool_call")
-                    || kind.contains("web_search")
-                    || kind.contains("computer_call")
-                    || kind.contains("custom_tool") =>
-                {
-                    return Err(Error::UnsupportedOutput);
-                }
-                _ => {}
-            }
-            return Ok(None);
+            return on_frame(event.as_deref(), &data);
         }
         let line = std::mem::take(&mut self.line);
         if line[0] == b':' {
@@ -177,8 +118,143 @@ impl Decoder {
         Ok(None)
     }
 
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.line.is_empty() || !self.data.is_empty()
+    }
+}
+
+/// One decoder per response. Callbacks are provisional until a terminal event.
+pub(crate) struct Decoder {
+    sse: SseParser,
+    allow_tools: bool,
+    completed_items: Vec<Value>,
+    terminal: bool,
+}
+
+impl Decoder {
+    pub(crate) fn new() -> Self {
+        Self {
+            sse: SseParser::new(MAX_STREAM),
+            allow_tools: false,
+            completed_items: Vec::new(),
+            terminal: false,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn new_with_tools() -> Self {
+        Self {
+            sse: SseParser::new(MAX_STREAM),
+            allow_tools: true,
+            completed_items: Vec::new(),
+            terminal: false,
+        }
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        input: &[u8],
+        callback: &mut impl FnMut(DeltaKind, &str),
+    ) -> Result<Option<Response>, Error> {
+        match self.push_round(input, callback)? {
+            Some(memory_tools::Round::Finished(resp)) => Ok(Some(resp)),
+            Some(memory_tools::Round::Calls { .. }) => Err(Error::UnsupportedOutput),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn push_round(
+        &mut self,
+        input: &[u8],
+        callback: &mut impl FnMut(DeltaKind, &str),
+    ) -> Result<Option<memory_tools::Round>, Error> {
+        let allow_tools = self.allow_tools;
+        let completed_items = &mut self.completed_items;
+        let result = self.sse.push(input, |event, data| {
+            if data == b"[DONE]" {
+                return Ok(None);
+            }
+            let value: Value = serde_json::from_slice(data).map_err(|_| Error::InvalidResponse)?;
+            let kind = value
+                .get("type")
+                .and_then(Value::as_str)
+                .ok_or(Error::InvalidResponse)?;
+            if event.is_some_and(|name| name != kind && name != "message") {
+                return Err(Error::InvalidResponse);
+            }
+            match kind {
+                "response.output_text.delta" | "response.refusal.delta" => {
+                    let delta = value
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .ok_or(Error::InvalidResponse)?;
+                    callback(
+                        if kind == "response.output_text.delta" {
+                            DeltaKind::Text
+                        } else {
+                            DeltaKind::Refusal
+                        },
+                        delta,
+                    );
+                }
+                "response.output_item.done" if allow_tools => {
+                    if let Some(item) = value.get("item").filter(|v| v.is_object()) {
+                        completed_items.push(item.clone());
+                    }
+                }
+                "response.completed" | "response.incomplete" => {
+                    let mut response = value
+                        .get("response")
+                        .cloned()
+                        .ok_or(Error::InvalidResponse)?;
+                    let expected = if kind == "response.completed" {
+                        "completed"
+                    } else {
+                        "incomplete"
+                    };
+                    if response.get("status").and_then(Value::as_str) != Some(expected) {
+                        return Err(Error::InvalidResponse);
+                    }
+                    if allow_tools
+                        && response
+                            .get("output")
+                            .and_then(Value::as_array)
+                            .is_none_or(Vec::is_empty)
+                        && !completed_items.is_empty()
+                    {
+                        response["output"] = Value::Array(std::mem::take(completed_items));
+                    }
+                    let round = if allow_tools {
+                        memory_tools::parse_round_value(&response)?
+                    } else {
+                        memory_tools::Round::Finished(parse_response_value(&response)?)
+                    };
+                    return Ok(Some(round));
+                }
+                "response.failed" | "error" => return Err(Error::ProviderFailed),
+                kind if kind.contains("web_search")
+                    || kind.contains("computer_call")
+                    || kind.contains("custom_tool") =>
+                {
+                    return Err(Error::UnsupportedOutput);
+                }
+                kind if !allow_tools
+                    && (kind.contains("function_call") || kind.contains("tool_call")) =>
+                {
+                    return Err(Error::UnsupportedOutput);
+                }
+                _ => {}
+            }
+            Ok(None)
+        })?;
+        if result.is_some() {
+            self.terminal = true;
+        }
+        Ok(result)
+    }
+
     pub(crate) fn finish(self) -> Result<(), Error> {
-        if self.terminal {
+        if self.terminal && !self.sse.has_pending() {
             Ok(())
         } else {
             Err(Error::StreamInterrupted)

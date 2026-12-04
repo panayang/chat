@@ -120,20 +120,44 @@ impl DeepSeekTools {
         capability: Capability,
         protocol: &str,
     ) -> Result<Url, Error> {
+        let modalities_ok = match capability {
+            Capability::Search => {
+                model.input.contains(&chat_core::Modality::Text)
+                    && model.output.contains(&chat_core::Modality::Text)
+            }
+            Capability::Ocr => {
+                (model.input.contains(&chat_core::Modality::Image)
+                    || model.input.contains(&chat_core::Modality::Document))
+                    && model.output.contains(&chat_core::Modality::Text)
+            }
+            Capability::Tts => {
+                model.input.contains(&chat_core::Modality::Text)
+                    && model.output.contains(&chat_core::Modality::Audio)
+            }
+            Capability::Asr => {
+                model.input.contains(&chat_core::Modality::Audio)
+                    && model.output.contains(&chat_core::Modality::Text)
+            }
+            _ => false,
+        };
         if model.kind != ModelKind::Tool
-            || model.provider != "deepseek"
             || model.protocol != protocol
             || !model.capabilities.contains(&capability)
+            || !modalities_ok
         {
             return Err(Error::InvalidModel);
         }
         let path = model.endpoint.as_deref().ok_or(Error::InvalidEndpoint)?;
-        if !path.starts_with('/')
-            || path.starts_with("//")
-            || path.contains(['?', '#', '\\'])
-            || path.split('/').any(|p| p == "." || p == "..")
-        {
+        if !crate::valid_endpoint_path(path) {
             return Err(Error::InvalidEndpoint);
+        }
+        if let Some(base_url) = model.base_url.as_deref() {
+            return crate::resolve_endpoint_url(
+                Some(base_url),
+                "https://api.deepseek.com",
+                "/v1",
+                path,
+            );
         }
         let mut endpoint = self.base.clone();
         endpoint.set_path(path);
@@ -165,15 +189,6 @@ impl DeepSeekTools {
         }
         Ok(output)
     }
-    async fn json<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> Result<T, Error> {
-        let bytes = Self::read(response, MAX_JSON).await?;
-        let value: Value = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)?;
-        // OCR can report a failed job with HTTP 200 after keepalive newlines.
-        if value.get("error").is_some_and(|v| !v.is_null()) {
-            return Err(Error::ProviderFailed);
-        }
-        serde_json::from_value(value).map_err(|_| Error::InvalidResponse)
-    }
 
     pub async fn search(
         &self,
@@ -196,7 +211,33 @@ impl DeepSeekTools {
             .send()
             .await
             .map_err(|_| Error::Transport)?;
-        Self::json(response).await
+        let bytes = Self::read(response, MAX_JSON).await?;
+        let value = crate::search::parse_json_no_error(&bytes)?;
+        let mut parsed: SearchResponse =
+            serde_json::from_value(value).map_err(|_| Error::InvalidResponse)?;
+        if parsed.results.len() > usize::from(request.count) {
+            return Err(Error::InvalidResponse);
+        }
+        for item in &mut parsed.results {
+            item.title = crate::search::bounded(&item.title, 300);
+            item.url = crate::search::result_url(&item.url);
+            item.snippet = crate::search::bounded(&item.snippet, 1500);
+            item.summary = crate::search::bounded(&item.summary, 4000);
+            item.content = crate::search::bounded(&item.content, 32000);
+            item.site_name = item
+                .site_name
+                .as_deref()
+                .map(|s| crate::search::bounded(s, 200));
+            item.site_icon = item
+                .site_icon
+                .as_deref()
+                .map(crate::search::result_url);
+            item.date = item
+                .date
+                .as_deref()
+                .map(|s| crate::search::bounded(s, 128));
+        }
+        Ok(parsed)
     }
 
     /// Fetch is a distinct, billable DeepSeek endpoint; URL contents are untrusted.
@@ -206,15 +247,27 @@ impl DeepSeekTools {
         }
         // Validate the configured search entry, then use the provider's separate fetch path.
         self.endpoint(search_model, Capability::Search, "deepseek_search")?;
-        let mut endpoint = self.base.clone();
-        endpoint.set_path("/v1/tools/fetch");
+        let endpoint = if let Some(base_url) = search_model.base_url.as_deref() {
+            crate::resolve_endpoint_url(
+                Some(base_url),
+                "https://api.deepseek.com",
+                "/v1",
+                "/v1/tools/fetch",
+            )?
+        } else {
+            let mut endpoint = self.base.clone();
+            endpoint.set_path("/v1/tools/fetch");
+            endpoint
+        };
         let response = self
             .post(endpoint)?
             .json(&json!({"url": url}))
             .send()
             .await
             .map_err(|_| Error::Transport)?;
-        Self::json(response).await
+        let bytes = Self::read(response, MAX_JSON).await?;
+        let (title, content) = crate::search::parse_page(&bytes)?;
+        Ok(FetchResponse { title, content })
     }
 
     pub async fn ocr(
@@ -231,6 +284,7 @@ impl DeepSeekTools {
             .part("file", Part::bytes(bytes).file_name("document"));
         let response = self
             .post(endpoint)?
+            .timeout(Duration::from_secs(180))
             .multipart(form)
             .send()
             .await
@@ -262,14 +316,19 @@ impl DeepSeekTools {
             .send()
             .await
             .map_err(|_| Error::Transport)?;
-        let result: Transcription = Self::json(response).await?;
-        if result.request_id.trim().is_empty()
-            || result.request_id.len() > 256
-            || result.duration_ms > 120_000
-        {
-            return Err(Error::InvalidResponse);
-        }
-        Ok(result)
+        let bytes = Zeroizing::new(Self::read(response, MAX_JSON).await?);
+        let transcript = crate::audio::parse_transcript(&bytes)?;
+        let raw: Value = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)?;
+        let request_id = raw
+            .get("request_id")
+            .and_then(Value::as_str)
+            .ok_or(Error::InvalidResponse)?
+            .to_owned();
+        Ok(Transcription {
+            request_id,
+            text: transcript.text,
+            duration_ms: transcript.duration_ms,
+        })
     }
 
     pub async fn synthesize(

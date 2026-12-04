@@ -91,6 +91,20 @@ struct RawPage {
     title: String,
     content: String,
 }
+const MAX_SEARCH_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) fn parse_json_no_error(bytes: &[u8]) -> Result<serde_json::Value, Error> {
+    if bytes.len() > MAX_SEARCH_RESPONSE_BYTES {
+        return Err(Error::ResponseTooLarge);
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| Error::InvalidResponse)?;
+    if value.get("error").is_some_and(|error| !error.is_null()) {
+        return Err(Error::ProviderFailed);
+    }
+    Ok(value)
+}
+
 pub fn bounded(value: &str, max: usize) -> String {
     let mut output: String = value.chars().filter(|ch| (!ch.is_control() || matches!(ch, '\n' | '\t')) && !matches!(*ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).take(max + 1).collect();
     if output.chars().count() > max {
@@ -109,8 +123,9 @@ pub fn result_url(value: &str) -> String {
     }
 }
 pub fn parse_search(bytes: &[u8], requested: u8) -> Result<Vec<Item>, Error> {
+    let value = parse_json_no_error(bytes)?;
     let response: SearchResponse =
-        serde_json::from_slice(bytes).map_err(|_| Error::InvalidResponse)?;
+        serde_json::from_value(value).map_err(|_| Error::InvalidResponse)?;
     if !(1..=50).contains(&requested) || response.results.len() > usize::from(requested) {
         return Err(Error::InvalidResponse);
     }
@@ -127,7 +142,8 @@ pub fn parse_search(bytes: &[u8], requested: u8) -> Result<Vec<Item>, Error> {
         .collect())
 }
 pub fn parse_page(bytes: &[u8]) -> Result<(String, String), Error> {
-    let page: RawPage = serde_json::from_slice(bytes).map_err(|_| Error::InvalidResponse)?;
+    let value = parse_json_no_error(bytes)?;
+    let page: RawPage = serde_json::from_value(value).map_err(|_| Error::InvalidResponse)?;
     Ok((bounded(&page.title, 300), bounded(&page.content, 32000)))
 }
 pub fn valid_url(value: &str) -> bool {
@@ -153,7 +169,18 @@ mod tests {
         assert!(!valid_url(" https://example.test/"));
         let input = br#"{"results":[{"title":"abc\u202e","url":"https://example.test","snippet":"ok","summary":"","content":""}]}"#;
         assert_eq!(parse_search(input, 1).unwrap()[0].title, "abc");
-        assert!(parse_search(br#"{"error":{"message":"x"}}"#, 1).is_err());
+        assert_eq!(
+            parse_search(br#"{"error":{"message":"x"}}"#, 1),
+            Err(Error::ProviderFailed)
+        );
+        assert_eq!(
+            parse_page(br#"{"error":{"message":"x"}}"#),
+            Err(Error::ProviderFailed)
+        );
+        assert_eq!(
+            parse_page(br#"{"title":"hi\u202e","content":"body\u0007ok"}"#).unwrap(),
+            ("hi".into(), "bodyok".into())
+        );
         for unsafe_url in [
             "https://example.test/\nprivate",
             "https://example.test/\u{202e}path",

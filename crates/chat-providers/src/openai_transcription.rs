@@ -39,6 +39,19 @@ impl AudioFormat {
             Self::Webm => ("audio.webm", "audio/webm"),
         }
     }
+
+    #[allow(dead_code)]
+    pub(crate) fn from_mime(mime: &str) -> Option<Self> {
+        match mime {
+            "audio/flac" => Some(Self::Flac),
+            "audio/mpeg" | "audio/mp3" => Some(Self::Mp3),
+            "audio/mp4" => Some(Self::Mp4),
+            "audio/ogg" => Some(Self::Ogg),
+            "audio/wav" => Some(Self::Wav),
+            "audio/webm" => Some(Self::Webm),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -75,15 +88,18 @@ impl Options {
         Ok(())
     }
 }
-/// Limit handling here to the documented GPT-Transcribe file endpoint.
-/// Other realtime/transcription models require their own protocol adapter.
+/// Supports any catalog model configured with the `openai_transcription` protocol
+/// and a valid non-empty `model_id`, enabling TOML hot-plugging.
 pub fn supports_model(model: &Model) -> bool {
-    model.provider == "openai"
-        && model.protocol == "openai_transcription"
-        && model.model_id == "gpt-transcribe"
+    model.protocol == "openai_transcription"
+        && crate::valid_model_id(&model.model_id)
         && model.capabilities.contains(&Capability::Asr)
         && model.input.contains(&Modality::Audio)
         && model.output.contains(&Modality::Text)
+        && model
+            .base_url
+            .as_deref()
+            .is_none_or(crate::valid_https_base_url)
 }
 fn validate(model: &Model, key: &str, bytes: &[u8], options: &Options) -> Result<(), Error> {
     if !supports_model(model) {
@@ -114,7 +130,12 @@ pub fn parse_transcript(bytes: &[u8]) -> Result<Transcript, Error> {
     if bytes.len() > MAX_RESPONSE_BYTES {
         return Err(Error::ResponseTooLarge);
     }
-    let result: Transcript = serde_json::from_slice(bytes).map_err(|_| Error::InvalidResponse)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| Error::InvalidResponse)?;
+    if value.get("error").is_some_and(|error| !error.is_null()) {
+        return Err(Error::ProviderFailed);
+    }
+    let result: Transcript = serde_json::from_value(value).map_err(|_| Error::InvalidResponse)?;
     if result.languages.len() > 100
         || result
             .languages
@@ -124,6 +145,15 @@ pub fn parse_transcript(bytes: &[u8]) -> Result<Transcript, Error> {
         return Err(Error::InvalidResponse);
     }
     Ok(result)
+}
+
+pub(crate) fn transcription_endpoint(model: &Model) -> Result<url::Url, Error> {
+    crate::resolve_endpoint_url(
+        model.base_url.as_deref(),
+        "https://api.openai.com",
+        "/v1",
+        "/audio/transcriptions",
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -187,9 +217,14 @@ impl Client {
         let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", *self.key))
             .map_err(|_| Error::InvalidKey)?;
         auth.set_sensitive(true);
+        let endpoint = if model.base_url.is_some() {
+            transcription_endpoint(model)?
+        } else {
+            self.endpoint.clone()
+        };
         let response = self
             .client
-            .post(self.endpoint.clone())
+            .post(endpoint)
             .header(reqwest::header::AUTHORIZATION, auth)
             .multipart(form)
             .send()
@@ -299,8 +334,9 @@ pub async fn transcribe_browser(
     init.set_cache(RequestCache::NoStore);
     init.set_referrer_policy(web_sys::ReferrerPolicy::NoReferrer);
     init.set_body(form.as_ref());
+    let endpoint = transcription_endpoint(model)?;
     let request =
-        Request::new_with_str_and_init("https://api.openai.com/v1/audio/transcriptions", &init)
+        Request::new_with_str_and_init(endpoint.as_str(), &init)
             .map_err(|_| Error::Transport)?;
     request
         .headers()
@@ -393,6 +429,14 @@ mod tests {
         assert_eq!(
             parse_transcript(&vec![0; MAX_RESPONSE_BYTES + 1]).unwrap_err(),
             Error::ResponseTooLarge
+        );
+        let mut custom = self::model();
+        custom.model_id = "gpt-transcribe-custom-2027".into();
+        custom.base_url = Some("https://eu.openai.example/v1".into());
+        assert!(supports_model(&custom));
+        assert_eq!(
+            transcription_endpoint(&custom).unwrap().as_str(),
+            "https://eu.openai.example/v1/audio/transcriptions"
         );
     }
     #[cfg(not(target_arch = "wasm32"))]

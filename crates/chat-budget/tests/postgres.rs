@@ -454,3 +454,83 @@ async fn non_chat_reservation_is_atomic_and_rejects_reuse() {
     );
     tx.rollback().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn auto_budget_provisioning_period_reset_settle_auto_and_release_on_failure() {
+    let pool = isolated_pool().await;
+    let ledger = Ledger::new(pool.clone());
+    ledger.migrate().await.unwrap();
+    ledger.migrate().await.unwrap();
+
+    let user = Uuid::new_v4();
+    ledger.set_service_limit(10_000).await.unwrap();
+    ledger.set_default_user_limit(500).await.unwrap();
+    assert_eq!(ledger.default_user_limit().await.unwrap(), Some(500));
+
+    ledger.ensure_user_account(user, 500).await.unwrap();
+    // Second ensure must not overwrite an existing customized user limit.
+    ledger.set_user_limit(user, 1_000).await.unwrap();
+    ledger.ensure_user_account(user, 200).await.unwrap();
+    assert_eq!(ledger.user_balance(user).await.unwrap().limit_microusd, 1_000);
+
+    // release_on_failure works for both 'reserved' and 'in_flight', but never 'settled'.
+    let req_reserved = Uuid::new_v4();
+    ledger.reserve(req_reserved, user, 400).await.unwrap();
+    ledger.release_on_failure(req_reserved, user).await.unwrap();
+    assert_eq!(
+        ledger.release_on_failure(req_reserved, user).await,
+        Err(Error::InvalidState)
+    );
+    assert_eq!(ledger.user_balance(user).await.unwrap().reserved_microusd, 0);
+
+    let req_inflight = Uuid::new_v4();
+    ledger.reserve(req_inflight, user, 400).await.unwrap();
+    ledger.mark_dispatched(req_inflight, user).await.unwrap();
+    ledger.release_on_failure(req_inflight, user).await.unwrap();
+    assert_eq!(ledger.user_balance(user).await.unwrap().reserved_microusd, 0);
+
+    // settle_auto settles both service and user balances atomically.
+    let req_settle = Uuid::new_v4();
+    ledger.reserve(req_settle, user, 900).await.unwrap();
+    ledger.mark_dispatched(req_settle, user).await.unwrap();
+    ledger.settle_auto(req_settle, user, 850).await.unwrap();
+    assert_eq!(
+        ledger.release_on_failure(req_settle, user).await,
+        Err(Error::InvalidState)
+    );
+    assert_eq!(ledger.user_balance(user).await.unwrap().spent_microusd, 850);
+    assert_eq!(ledger.service_balance().await.unwrap().spent_microusd, 850);
+
+    // Exhausted user cannot reserve 200 within same period.
+    assert_eq!(
+        ledger.reserve(Uuid::new_v4(), user, 200).await,
+        Err(Error::LimitExceeded)
+    );
+
+    // Simulate an open reservation blocking period auto-reset even after 31 days.
+    let req_open = Uuid::new_v4();
+    ledger.reserve(req_open, user, 100).await.unwrap();
+    sqlx::query(
+        "UPDATE budget_accounts SET period_start = clock_timestamp() - interval '31 days'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // With an open reservation, spent_microusd must NOT reset.
+    assert_eq!(
+        ledger.reserve(Uuid::new_v4(), user, 200).await,
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(ledger.user_balance(user).await.unwrap().spent_microusd, 850);
+
+    // Release the open reservation; now rolling period auto-reset clears spent_microusd on next reserve.
+    ledger.release_on_failure(req_open, user).await.unwrap();
+    let req_after_reset = Uuid::new_v4();
+    ledger.reserve(req_after_reset, user, 200).await.unwrap();
+    let (svc, usr) = ledger.balances(user).await.unwrap();
+    assert_eq!(svc.spent_microusd, 0);
+    assert_eq!(usr.spent_microusd, 0);
+    assert_eq!(svc.reserved_microusd, 200);
+    assert_eq!(usr.reserved_microusd, 200);
+}

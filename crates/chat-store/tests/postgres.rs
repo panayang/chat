@@ -669,3 +669,155 @@ async fn encrypted_sync_and_shares_are_owner_scoped_and_revocable() {
         Some(Error::NotFound)
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn memory_skills_delete_and_dream_config_respect_session_locks_and_due_worker() {
+    let url = std::env::var("CHAT_TEST_DATABASE_URL").expect("disposable database required");
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&url)
+        .await
+        .unwrap();
+    let auth = Registration::new(pool.clone(), [14; 32]);
+    auth.migrate().await.unwrap();
+    let store = Store::new(pool.clone(), auth.clone(), [19; 32]);
+    store.migrate().await.unwrap();
+    store.migrate().await.unwrap();
+
+    let owner = Uuid::new_v4();
+    let token = account(&pool, owner, 9).await;
+    let mut mem = chat_core::memory::MemoryStore::new(owner);
+    mem.user_upsert(
+        None,
+        chat_core::memory::FactInput {
+            category: "pref".into(),
+            text: "dark mode".into(),
+            tags: Default::default(),
+        },
+    )
+    .unwrap();
+    let rev = store
+        .save_memory(&token, Storage::Synced, &mem, None)
+        .await
+        .unwrap();
+    assert_eq!(rev, 0);
+    let (loaded_rev, loaded_mem) = store.load_memory(&token).await.unwrap();
+    assert_eq!(loaded_rev, 0);
+    assert_eq!(loaded_mem.to_json().unwrap(), mem.to_json().unwrap());
+
+    // Internal dreaming worker can load & update active owner memory.
+    let (internal_rev, mut internal_mem) = store.load_memory_for_owner_internal(owner).await.unwrap();
+    assert_eq!(internal_rev, 0);
+    internal_mem
+        .user_upsert(
+            None,
+            chat_core::memory::FactInput {
+                category: "note".into(),
+                text: "condensed".into(),
+                tags: Default::default(),
+            },
+        )
+        .unwrap();
+    let next_rev = store
+        .save_memory_for_owner_internal(owner, &internal_mem, Some(0))
+        .await
+        .unwrap();
+    assert_eq!(next_rev, 1);
+
+    // Delete memory respects expected_revision and returns NotFound afterward.
+    assert_eq!(
+        store.delete_memory(&token, Some(0)).await,
+        Err(Error::Conflict)
+    );
+    store.delete_memory(&token, Some(1)).await.unwrap();
+    assert_eq!(
+        store.delete_memory(&token, None).await,
+        Err(Error::NotFound)
+    );
+    assert_eq!(store.load_memory(&token).await.err(), Some(Error::NotFound));
+
+    // Skills save/load/delete.
+    let mut skills = chat_core::skills::SkillLibrary::default();
+    skills
+        .upsert("concise".into(), "Be concise".into())
+        .unwrap();
+    let srev = store.save_skills(&token, &skills, None).await.unwrap();
+    assert_eq!(srev, 0);
+    let (loaded_srev, _) = store.load_skills(&token).await.unwrap();
+    assert_eq!(loaded_srev, 0);
+    store.delete_skills(&token, Some(0)).await.unwrap();
+    assert_eq!(store.load_skills(&token).await.err(), Some(Error::NotFound));
+
+    // Dream config defaults, updates, due listing, and completion.
+    let initial_cfg = store.get_dream_config(&token).await.unwrap();
+    assert!(!initial_cfg.enabled);
+    assert_eq!(initial_cfg.interval_seconds, 86_400);
+    assert_eq!(initial_cfg.next_due_unix, None);
+
+    let enabled_cfg = store.set_dream_config(&token, true, 120).await.unwrap();
+    assert!(enabled_cfg.enabled);
+    assert_eq!(enabled_cfg.interval_seconds, 120);
+    assert!(enabled_cfg.next_due_unix.is_some());
+    assert!(
+        !store
+            .list_due_dream_owners(100)
+            .await
+            .unwrap()
+            .iter()
+            .any(|d| d.owner_id == owner)
+    );
+
+    sqlx::query(
+        "UPDATE stored_dream_config SET next_due_at = clock_timestamp() - interval '5 seconds' WHERE owner_id = $1",
+    )
+    .bind(owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let due = store.list_due_dream_owners(100).await.unwrap();
+    assert!(due.iter().any(|d| d.owner_id == owner));
+    let completed = store.mark_dream_completed(owner).await.unwrap();
+    assert!(completed.last_run_unix.is_some());
+    assert!(completed.next_due_unix.is_some());
+    assert!(
+        !store
+            .list_due_dream_owners(100)
+            .await
+            .unwrap()
+            .iter()
+            .any(|d| d.owner_id == owner)
+    );
+
+    // Session-auth TOCTOU fix: a disabled account lock blocks load_memory until commit, then fails auth.
+    let mut disable = pool.begin().await.unwrap();
+    sqlx::query("UPDATE auth_users SET state='disabled' WHERE id=$1")
+        .bind(owner)
+        .execute(&mut *disable)
+        .await
+        .unwrap();
+    let waiting_store = store.clone();
+    let waiting_tok = token.clone();
+    let waiting = tokio::spawn(async move { waiting_store.load_memory(&waiting_tok).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%SELECT id FROM auth_users WHERE id=%FOR SHARE%')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    disable.commit().await.unwrap();
+    assert_eq!(waiting.await.unwrap().err(), Some(Error::Authentication));
+    assert!(store.list_due_dream_owners(100).await.unwrap().iter().all(|d| d.owner_id != owner));
+
+    pool.close().await;
+}

@@ -767,3 +767,260 @@ async fn offline_breached_password_rejection_does_not_consume_invitation() {
     );
     pool.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn phase3_auth_extensions_username_rotation_totp_piv_and_pg_ceremonies() {
+    use chat_auth::passkey_registry::PasskeyRegistry;
+    use chat_auth::passkeys::PasskeyCeremonies;
+    use chat_auth::piv::{
+        PivError, PivVerification, enroll_credential_verified, list_credentials,
+        revoke_credential_verified,
+    };
+    use rcgen::{CertificateParams, DnType, KeyPair};
+    use webauthn_authenticator_rs::{WebauthnAuthenticator, softpasskey::SoftPasskey};
+    use webauthn_rs::prelude::Url;
+
+    let url = std::env::var("CHAT_TEST_DATABASE_URL").expect("disposable database required");
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&url)
+        .await
+        .unwrap();
+    let key = [61u8; 32];
+    let auth = Registration::new(pool.clone(), key);
+    auth.migrate().await.unwrap();
+    auth.migrate().await.unwrap();
+
+    // 1. Duplicate username maps to Error::UsernameTaken and does not consume invite.
+    let inv1 = auth.create_invite(600).await.unwrap();
+    let inv2 = auth.create_invite(600).await.unwrap();
+    let username = format!("u{}", uuid::Uuid::new_v4().simple());
+    let username = &username[..24];
+    let acct = auth
+        .register(&inv1, username, "A strong unique mountain lantern 839!")
+        .await
+        .unwrap();
+    assert_eq!(
+        auth.register(&inv2, username, "Another strong unique lantern 840!")
+            .await
+            .err(),
+        Some(Error::UsernameTaken)
+    );
+    // inv2 remained unused and can register a different username.
+    let passkey_username = format!("p{}", uuid::Uuid::new_v4().simple());
+    let passkey_username = &passkey_username[..24];
+    let passkey_pending = auth
+        .register(&inv2, passkey_username, "A strong passkey first phrase 901!")
+        .await
+        .unwrap();
+
+    // 2. Passkey-first registration + backup TOTP enrollment + session rotation.
+    let registry =
+        PasskeyRegistry::new(auth.clone(), "chat.apich.org", "https://chat.apich.org").unwrap();
+    let origin = Url::parse("https://chat.apich.org").unwrap();
+    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let (opts, handle) = registry
+        .start_initial_registration(passkey_pending.user_id, &passkey_pending.enrollment_token)
+        .await
+        .unwrap();
+    let reg_resp = authenticator.do_registration(origin.clone(), opts).unwrap();
+    registry
+        .finish_initial_registration(
+            passkey_pending.user_id,
+            &passkey_pending.enrollment_token,
+            &handle,
+            &reg_resp,
+            "primary",
+        )
+        .await
+        .unwrap();
+
+    let challenge = auth
+        .begin_login(passkey_username, "A strong passkey first phrase 901!")
+        .await
+        .unwrap();
+    let (auth_opts, auth_handle) = registry.start_login(&challenge).await.unwrap();
+    let auth_resp = authenticator
+        .do_authentication(origin.clone(), auth_opts)
+        .unwrap();
+    let session = registry
+        .finish_login(&challenge, &auth_handle, &auth_resp, "workstation")
+        .await
+        .unwrap();
+
+    let secret = auth
+        .enroll_totp_for_active_user(&session.token)
+        .await
+        .unwrap();
+    assert_eq!(
+        auth.enroll_totp_for_active_user(&session.token).await.err(),
+        Some(Error::EnrollmentUnavailable)
+    );
+
+    // Rotate session preserves user, device_label, expires_at ceiling and revokes old session.
+    let old_expires: i64 = sqlx::query_scalar(
+        "SELECT floor(extract(epoch from expires_at))::bigint FROM auth_sessions WHERE id=$1",
+    )
+    .bind(session.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE auth_sessions SET last_seen_at = clock_timestamp() - interval '20 minutes' WHERE id=$1")
+        .bind(session.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let rotated = auth.rotate_session(&session.token).await.unwrap();
+    assert_ne!(rotated.id, session.id);
+    assert_eq!(
+        auth.authenticate_session(&session.token).await.err(),
+        Some(Error::InvalidCredentials)
+    );
+    assert_eq!(
+        auth.authenticate_session(&rotated.token).await.unwrap(),
+        (rotated.id, passkey_pending.user_id)
+    );
+    let rot_row = sqlx::query(
+        "SELECT rotated_from, device_label, floor(extract(epoch from expires_at))::bigint AS exp FROM auth_sessions WHERE id=$1",
+    )
+    .bind(rotated.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rot_row.get::<Option<uuid::Uuid>, _>("rotated_from"), Some(session.id));
+    assert_eq!(rot_row.get::<String, _>("device_label"), "workstation");
+    assert_eq!(rot_row.get::<i64, _>("exp"), old_expires);
+
+    // 3. PIV enrollment (step-up TOTP + live mTLS), security events, login_with_piv, and revocation.
+    let mut cert_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    cert_params
+        .distinguished_name
+        .push(DnType::CommonName, "piv.user@example.org");
+    let cert_kp = KeyPair::generate().unwrap();
+    let cert = cert_params.self_signed(&cert_kp).unwrap();
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp()))::bigint")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let code = totp_sha512(secret.as_ref(), now as u64).unwrap();
+    let code_str = std::str::from_utf8(&code).unwrap();
+    let piv_id = enroll_credential_verified(
+        &pool,
+        passkey_pending.user_id,
+        "YubiKey PIV",
+        None,
+        cert.der(),
+        PivVerification::TotpAndLiveMtls {
+            code: code_str,
+            encryption_key: &key,
+            peer_cert_der: cert.der(),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let creds = list_credentials(&pool, passkey_pending.user_id).await.unwrap();
+    assert_eq!(creds.len(), 1);
+    assert_eq!(creds[0].subject_cn, "piv.user@example.org");
+    assert!(creds[0].active);
+
+    let piv_session = auth
+        .login_with_piv(cert.der(), "PIV Smartcard")
+        .await
+        .unwrap();
+    assert_eq!(
+        auth.authenticate_session(&piv_session.token).await.unwrap().1,
+        passkey_pending.user_id
+    );
+    revoke_credential_verified(
+        &pool,
+        passkey_pending.user_id,
+        piv_id,
+        PivVerification::LiveMtls {
+            peer_cert_der: cert.der(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        auth.login_with_piv(cert.der(), "PIV Smartcard").await.err(),
+        Some(Error::InvalidCredentials)
+    );
+    assert_eq!(
+        revoke_credential_verified(
+            &pool,
+            passkey_pending.user_id,
+            piv_id,
+            PivVerification::LiveMtls {
+                peer_cert_der: cert.der(),
+            },
+        )
+        .await,
+        Err(PivError::Unauthorized)
+    );
+    let piv_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auth_security_events WHERE user_id=$1 AND kind IN ('piv_added','piv_revoked','totp_activated')",
+    )
+    .bind(passkey_pending.user_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(piv_events, 3);
+
+    // 4. Postgres-backed WebAuthn ceremony persistence round-trip.
+    let ceremonies = PasskeyCeremonies::new("chat.apich.org", "https://chat.apich.org")
+        .unwrap()
+        .with_pool(pool.clone());
+    let (pg_opts, pg_handle) = ceremonies
+        .start_registration_pg(
+            &pool,
+            acct.user_id,
+            &acct.enrollment_token,
+            "initial_registration",
+            username,
+            &[],
+        )
+        .await
+        .unwrap();
+    let pg_resp = authenticator.do_registration(origin.clone(), pg_opts).unwrap();
+    let pg_key = ceremonies
+        .finish_registration_pg(
+            &pool,
+            acct.user_id,
+            &acct.enrollment_token,
+            "initial_registration",
+            &pg_handle,
+            &pg_resp,
+        )
+        .await
+        .unwrap();
+    let (pg_auth_opts, pg_auth_handle) = ceremonies
+        .start_authentication_pg(
+            &pool,
+            acct.user_id,
+            &rotated.token,
+            "login",
+            std::slice::from_ref(&pg_key),
+        )
+        .await
+        .unwrap();
+    let pg_auth_resp = authenticator
+        .do_authentication(origin, pg_auth_opts)
+        .unwrap();
+    let (pg_auth_res, _) = ceremonies
+        .finish_authentication_pg(
+            &pool,
+            acct.user_id,
+            &rotated.token,
+            "login",
+            &pg_auth_handle,
+            &pg_auth_resp,
+        )
+        .await
+        .unwrap();
+    assert!(pg_auth_res.user_verified());
+
+    pool.close().await;
+}

@@ -76,6 +76,40 @@ pub struct ShareOptions {
     pub recipient: Option<Uuid>,
     pub lifetime_seconds: i64,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DreamConfigRecord {
+    pub owner_id: Uuid,
+    pub enabled: bool,
+    pub interval_seconds: i64,
+    pub next_due_unix: Option<i64>,
+    pub last_run_unix: Option<i64>,
+}
+
+const DEFAULT_DREAM_INTERVAL_SECONDS: i64 = 86_400;
+const MIN_DREAM_INTERVAL_SECONDS: i64 = 60;
+const MAX_DREAM_INTERVAL_SECONDS: i64 = 31_536_000;
+
+#[derive(Clone, Copy)]
+enum OwnerBlobKind {
+    Memory,
+    Skills,
+}
+
+impl OwnerBlobKind {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Memory => "stored_memories",
+            Self::Skills => "stored_skills",
+        }
+    }
+
+    fn aad_prefix(self) -> &'static [u8] {
+        match self {
+            Self::Memory => b"chat-memory-v1:",
+            Self::Skills => b"chat-skills-v1:",
+        }
+    }
+}
 
 impl Store {
     pub fn new(pool: PgPool, auth: Registration, key: [u8; 32]) -> Self {
@@ -91,6 +125,10 @@ impl Store {
             .await
             .map_err(|_| Error::Database)?;
         sqlx::raw_sql(include_str!("../migrations/0002_memory_skills.sql"))
+            .execute(&self.pool)
+            .await
+            .map_err(|_| Error::Database)?;
+        sqlx::raw_sql(include_str!("../migrations/0003_dream_config.sql"))
             .execute(&self.pool)
             .await
             .map_err(|_| Error::Database)?;
@@ -148,6 +186,111 @@ impl Store {
         }
     }
 
+    fn owner_aad(kind: OwnerBlobKind, owner: Uuid) -> Vec<u8> {
+        let mut aad = kind.aad_prefix().to_vec();
+        aad.extend_from_slice(owner.as_bytes());
+        aad
+    }
+
+    async fn save_owner_blob_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        kind: OwnerBlobKind,
+        owner: Uuid,
+        plaintext: &[u8],
+        expected_revision: Option<i64>,
+    ) -> Result<i64, Error> {
+        let table = kind.table();
+        let ciphertext = self.encrypt(&Self::owner_aad(kind, owner), plaintext)?;
+        let select_sql = format!("SELECT revision FROM {table} WHERE owner_id = $1 FOR UPDATE");
+        let current = sqlx::query(&select_sql)
+            .bind(owner)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|_| Error::Database)?;
+        let next = match (current, expected_revision) {
+            (None, None) => 0,
+            (None, Some(_)) => return Err(Error::NotFound),
+            (Some(row), Some(expected)) if row.get::<i64, _>("revision") == expected => {
+                expected.checked_add(1).ok_or(Error::Conflict)?
+            }
+            (Some(_), _) => return Err(Error::Conflict),
+        };
+        let upsert_sql = format!(
+            "INSERT INTO {table} (owner_id, revision, ciphertext) VALUES ($1, $2, $3) \
+             ON CONFLICT (owner_id) DO UPDATE SET revision = EXCLUDED.revision, ciphertext = EXCLUDED.ciphertext, updated_at = clock_timestamp()"
+        );
+        sqlx::query(&upsert_sql)
+            .bind(owner)
+            .bind(next)
+            .bind(ciphertext)
+            .execute(&mut **tx)
+            .await
+            .map_err(|_| Error::Database)?;
+        Ok(next)
+    }
+
+    async fn load_owner_blob_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        kind: OwnerBlobKind,
+        owner: Uuid,
+    ) -> Result<(i64, Zeroizing<Vec<u8>>), Error> {
+        let table = kind.table();
+        let select_sql = format!("SELECT revision, ciphertext FROM {table} WHERE owner_id = $1");
+        let row = sqlx::query(&select_sql)
+            .bind(owner)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|_| Error::Database)?
+            .ok_or(Error::NotFound)?;
+        let revision: i64 = row.get("revision");
+        let ciphertext: Vec<u8> = row.get("ciphertext");
+        let plaintext = self.decrypt(&Self::owner_aad(kind, owner), &ciphertext)?;
+        Ok((revision, plaintext))
+    }
+
+    async fn delete_owner_blob(
+        &self,
+        session: &str,
+        kind: OwnerBlobKind,
+        expected_revision: Option<i64>,
+    ) -> Result<(), Error> {
+        if expected_revision.is_some_and(|r| r < 0) {
+            return Err(Error::InvalidInput);
+        }
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
+        let (_, owner) = self
+            .auth
+            .lock_session(&mut tx, session)
+            .await
+            .map_err(|_| Error::Authentication)?;
+        let table = kind.table();
+        let select_sql = format!("SELECT revision FROM {table} WHERE owner_id = $1 FOR UPDATE");
+        let current = sqlx::query(&select_sql)
+            .bind(owner)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| Error::Database)?
+            .ok_or(Error::NotFound)?;
+        if let Some(expected) = expected_revision
+            && current.get::<i64, _>("revision") != expected
+        {
+            return Err(Error::Conflict);
+        }
+        let delete_sql = format!("DELETE FROM {table} WHERE owner_id = $1");
+        let removed = sqlx::query(&delete_sql)
+            .bind(owner)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| Error::Database)?
+            .rows_affected();
+        if removed != 1 {
+            return Err(Error::NotFound);
+        }
+        tx.commit().await.map_err(|_| Error::Database)
+    }
+
     pub async fn save_memory(
         &self,
         session: &str,
@@ -158,41 +301,23 @@ impl Store {
         if storage != Storage::Synced || expected_revision.is_some_and(|r| r < 0) {
             return Err(Error::InvalidInput);
         }
+        let json = Zeroizing::new(memory.to_json().map_err(|_| Error::InvalidInput)?);
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
         let (_, user) = self
             .auth
-            .authenticate_session(session)
+            .lock_session(&mut tx, session)
             .await
             .map_err(|_| Error::Authentication)?;
-        let json = Zeroizing::new(memory.to_json().map_err(|_| Error::InvalidInput)?);
-        let mut aad = b"chat-memory-v1:".to_vec();
-        aad.extend_from_slice(user.as_bytes());
-        let ciphertext = self.encrypt(&aad, json.as_bytes())?;
-        let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
-        let current = sqlx::query(
-            "SELECT revision FROM stored_memories WHERE owner_id = $1 FOR UPDATE",
-        )
-        .bind(user)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|_| Error::Database)?;
-        let next = match (current, expected_revision) {
-            (None, None) => 0,
-            (None, Some(_)) => return Err(Error::NotFound),
-            (Some(row), Some(expected)) if row.get::<i64, _>("revision") == expected => {
-                expected.checked_add(1).ok_or(Error::Conflict)?
-            }
-            (Some(_), _) => return Err(Error::Conflict),
-        };
-        sqlx::query(
-            "INSERT INTO stored_memories (owner_id, revision, ciphertext) VALUES ($1, $2, $3) \
-             ON CONFLICT (owner_id) DO UPDATE SET revision = EXCLUDED.revision, ciphertext = EXCLUDED.ciphertext, updated_at = clock_timestamp()",
-        )
-        .bind(user)
-        .bind(next)
-        .bind(ciphertext)
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| Error::Database)?;
+        chat_core::memory::MemoryStore::from_json(user, &json).map_err(|_| Error::InvalidInput)?;
+        let next = self
+            .save_owner_blob_in_tx(
+                &mut tx,
+                OwnerBlobKind::Memory,
+                user,
+                json.as_bytes(),
+                expected_revision,
+            )
+            .await?;
         tx.commit().await.map_err(|_| Error::Database)?;
         Ok(next)
     }
@@ -201,28 +326,29 @@ impl Store {
         &self,
         session: &str,
     ) -> Result<(i64, chat_core::memory::MemoryStore), Error> {
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
         let (_, user) = self
             .auth
-            .authenticate_session(session)
+            .lock_session(&mut tx, session)
             .await
             .map_err(|_| Error::Authentication)?;
-        let row = sqlx::query(
-            "SELECT revision, ciphertext FROM stored_memories WHERE owner_id = $1",
-        )
-        .bind(user)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|_| Error::Database)?
-        .ok_or(Error::NotFound)?;
-        let revision: i64 = row.get("revision");
-        let ciphertext: Vec<u8> = row.get("ciphertext");
-        let mut aad = b"chat-memory-v1:".to_vec();
-        aad.extend_from_slice(user.as_bytes());
-        let plaintext = self.decrypt(&aad, &ciphertext)?;
+        let (revision, plaintext) = self
+            .load_owner_blob_in_tx(&mut tx, OwnerBlobKind::Memory, user)
+            .await?;
         let text = std::str::from_utf8(&plaintext).map_err(|_| Error::Crypto)?;
         let memory = chat_core::memory::MemoryStore::from_json(user, text)
             .map_err(|_| Error::Crypto)?;
+        tx.commit().await.map_err(|_| Error::Database)?;
         Ok((revision, memory))
+    }
+
+    pub async fn delete_memory(
+        &self,
+        session: &str,
+        expected_revision: Option<i64>,
+    ) -> Result<(), Error> {
+        self.delete_owner_blob(session, OwnerBlobKind::Memory, expected_revision)
+            .await
     }
 
     pub async fn save_skills(
@@ -234,41 +360,22 @@ impl Store {
         if expected_revision.is_some_and(|r| r < 0) {
             return Err(Error::InvalidInput);
         }
+        let toml = Zeroizing::new(skills.to_toml().map_err(|_| Error::InvalidInput)?);
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
         let (_, user) = self
             .auth
-            .authenticate_session(session)
+            .lock_session(&mut tx, session)
             .await
             .map_err(|_| Error::Authentication)?;
-        let toml = Zeroizing::new(skills.to_toml().map_err(|_| Error::InvalidInput)?);
-        let mut aad = b"chat-skills-v1:".to_vec();
-        aad.extend_from_slice(user.as_bytes());
-        let ciphertext = self.encrypt(&aad, toml.as_bytes())?;
-        let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
-        let current = sqlx::query(
-            "SELECT revision FROM stored_skills WHERE owner_id = $1 FOR UPDATE",
-        )
-        .bind(user)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|_| Error::Database)?;
-        let next = match (current, expected_revision) {
-            (None, None) => 0,
-            (None, Some(_)) => return Err(Error::NotFound),
-            (Some(row), Some(expected)) if row.get::<i64, _>("revision") == expected => {
-                expected.checked_add(1).ok_or(Error::Conflict)?
-            }
-            (Some(_), _) => return Err(Error::Conflict),
-        };
-        sqlx::query(
-            "INSERT INTO stored_skills (owner_id, revision, ciphertext) VALUES ($1, $2, $3) \
-             ON CONFLICT (owner_id) DO UPDATE SET revision = EXCLUDED.revision, ciphertext = EXCLUDED.ciphertext, updated_at = clock_timestamp()",
-        )
-        .bind(user)
-        .bind(next)
-        .bind(ciphertext)
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| Error::Database)?;
+        let next = self
+            .save_owner_blob_in_tx(
+                &mut tx,
+                OwnerBlobKind::Skills,
+                user,
+                toml.as_bytes(),
+                expected_revision,
+            )
+            .await?;
         tx.commit().await.map_err(|_| Error::Database)?;
         Ok(next)
     }
@@ -277,28 +384,224 @@ impl Store {
         &self,
         session: &str,
     ) -> Result<(i64, chat_core::skills::SkillLibrary), Error> {
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
         let (_, user) = self
             .auth
-            .authenticate_session(session)
+            .lock_session(&mut tx, session)
             .await
             .map_err(|_| Error::Authentication)?;
-        let row = sqlx::query(
-            "SELECT revision, ciphertext FROM stored_skills WHERE owner_id = $1",
-        )
-        .bind(user)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|_| Error::Database)?
-        .ok_or(Error::NotFound)?;
-        let revision: i64 = row.get("revision");
-        let ciphertext: Vec<u8> = row.get("ciphertext");
-        let mut aad = b"chat-skills-v1:".to_vec();
-        aad.extend_from_slice(user.as_bytes());
-        let plaintext = self.decrypt(&aad, &ciphertext)?;
+        let (revision, plaintext) = self
+            .load_owner_blob_in_tx(&mut tx, OwnerBlobKind::Skills, user)
+            .await?;
         let toml = std::str::from_utf8(&plaintext).map_err(|_| Error::Crypto)?;
         let skills =
             chat_core::skills::SkillLibrary::from_toml(toml).map_err(|_| Error::Crypto)?;
+        tx.commit().await.map_err(|_| Error::Database)?;
         Ok((revision, skills))
+    }
+
+    pub async fn delete_skills(
+        &self,
+        session: &str,
+        expected_revision: Option<i64>,
+    ) -> Result<(), Error> {
+        self.delete_owner_blob(session, OwnerBlobKind::Skills, expected_revision)
+            .await
+    }
+
+    pub async fn get_dream_config(&self, session: &str) -> Result<DreamConfigRecord, Error> {
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
+        let (_, owner) = self
+            .auth
+            .lock_session(&mut tx, session)
+            .await
+            .map_err(|_| Error::Authentication)?;
+        let row = sqlx::query(
+            "SELECT owner_id, enabled, interval_seconds,
+                    floor(extract(epoch from next_due_at))::bigint AS next_due_unix,
+                    floor(extract(epoch from last_run_at))::bigint AS last_run_unix
+             FROM stored_dream_config
+             WHERE owner_id = $1",
+        )
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| Error::Database)?;
+        tx.commit().await.map_err(|_| Error::Database)?;
+        Ok(match row {
+            Some(row) => dream_config_from_row(&row),
+            None => DreamConfigRecord {
+                owner_id: owner,
+                enabled: false,
+                interval_seconds: DEFAULT_DREAM_INTERVAL_SECONDS,
+                next_due_unix: None,
+                last_run_unix: None,
+            },
+        })
+    }
+
+    pub async fn set_dream_config(
+        &self,
+        session: &str,
+        enabled: bool,
+        interval_seconds: i64,
+    ) -> Result<DreamConfigRecord, Error> {
+        if !(MIN_DREAM_INTERVAL_SECONDS..=MAX_DREAM_INTERVAL_SECONDS).contains(&interval_seconds) {
+            return Err(Error::InvalidInput);
+        }
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
+        let (_, owner) = self
+            .auth
+            .lock_session(&mut tx, session)
+            .await
+            .map_err(|_| Error::Authentication)?;
+        let row = sqlx::query(
+            "INSERT INTO stored_dream_config (owner_id, enabled, interval_seconds, next_due_at, last_run_at)
+             VALUES (
+                 $1,
+                 $2,
+                 $3,
+                 CASE WHEN $2 THEN clock_timestamp() + ($3 * interval '1 second') ELSE NULL END,
+                 NULL
+             )
+             ON CONFLICT (owner_id) DO UPDATE SET
+                 enabled = EXCLUDED.enabled,
+                 interval_seconds = EXCLUDED.interval_seconds,
+                 next_due_at = CASE
+                     WHEN EXCLUDED.enabled THEN
+                         CASE
+                             WHEN stored_dream_config.enabled THEN
+                                 COALESCE(stored_dream_config.last_run_at, clock_timestamp()) + ($3 * interval '1 second')
+                             ELSE
+                                 clock_timestamp() + ($3 * interval '1 second')
+                         END
+                     ELSE NULL
+                 END
+             RETURNING owner_id, enabled, interval_seconds,
+                 floor(extract(epoch from next_due_at))::bigint AS next_due_unix,
+                 floor(extract(epoch from last_run_at))::bigint AS last_run_unix",
+        )
+        .bind(owner)
+        .bind(enabled)
+        .bind(interval_seconds)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| Error::Database)?;
+        tx.commit().await.map_err(|_| Error::Database)?;
+        Ok(dream_config_from_row(&row))
+    }
+
+    /// System/internal worker helper: list active owners whose dreaming run is currently due.
+    pub async fn list_due_dream_owners(&self, limit: i64) -> Result<Vec<DreamConfigRecord>, Error> {
+        if !(1..=1000).contains(&limit) {
+            return Err(Error::InvalidInput);
+        }
+        let rows = sqlx::query(
+            "SELECT d.owner_id, d.enabled, d.interval_seconds,
+                    floor(extract(epoch from d.next_due_at))::bigint AS next_due_unix,
+                    floor(extract(epoch from d.last_run_at))::bigint AS last_run_unix
+             FROM stored_dream_config d
+             JOIN auth_users u ON u.id = d.owner_id
+             WHERE u.state = 'active'
+               AND d.enabled = true
+               AND d.next_due_at IS NOT NULL
+               AND d.next_due_at <= clock_timestamp()
+             ORDER BY d.next_due_at ASC, d.owner_id ASC
+             LIMIT $1",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| Error::Database)?;
+        Ok(rows.iter().map(dream_config_from_row).collect())
+    }
+
+    /// System/internal worker helper: record completion of a dreaming run and
+    /// advance `next_due_at` if dreaming remains enabled.
+    pub async fn mark_dream_completed(&self, owner_id: Uuid) -> Result<DreamConfigRecord, Error> {
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
+        let row = sqlx::query(
+            "UPDATE stored_dream_config
+             SET last_run_at = clock_timestamp(),
+                 next_due_at = CASE
+                     WHEN enabled THEN clock_timestamp() + (interval_seconds * interval '1 second')
+                     ELSE NULL
+                 END
+             WHERE owner_id = $1
+             RETURNING owner_id, enabled, interval_seconds,
+                 floor(extract(epoch from next_due_at))::bigint AS next_due_unix,
+                 floor(extract(epoch from last_run_at))::bigint AS last_run_unix",
+        )
+        .bind(owner_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| Error::Database)?
+        .ok_or(Error::NotFound)?;
+        tx.commit().await.map_err(|_| Error::Database)?;
+        Ok(dream_config_from_row(&row))
+    }
+
+    /// System/internal worker helper: load an active owner's encrypted memory store.
+    pub async fn load_memory_for_owner_internal(
+        &self,
+        owner_id: Uuid,
+    ) -> Result<(i64, chat_core::memory::MemoryStore), Error> {
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
+        let active: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM auth_users WHERE id = $1 AND state = 'active' FOR SHARE",
+        )
+        .bind(owner_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| Error::Database)?;
+        if active.is_none() {
+            return Err(Error::NotFound);
+        }
+        let (revision, plaintext) = self
+            .load_owner_blob_in_tx(&mut tx, OwnerBlobKind::Memory, owner_id)
+            .await?;
+        let text = std::str::from_utf8(&plaintext).map_err(|_| Error::Crypto)?;
+        let memory = chat_core::memory::MemoryStore::from_json(owner_id, text)
+            .map_err(|_| Error::Crypto)?;
+        tx.commit().await.map_err(|_| Error::Database)?;
+        Ok((revision, memory))
+    }
+
+    /// System/internal worker helper: atomically save an active owner's updated memory store.
+    pub async fn save_memory_for_owner_internal(
+        &self,
+        owner_id: Uuid,
+        memory: &chat_core::memory::MemoryStore,
+        expected_revision: Option<i64>,
+    ) -> Result<i64, Error> {
+        if expected_revision.is_some_and(|r| r < 0) {
+            return Err(Error::InvalidInput);
+        }
+        let json = Zeroizing::new(memory.to_json().map_err(|_| Error::InvalidInput)?);
+        chat_core::memory::MemoryStore::from_json(owner_id, &json)
+            .map_err(|_| Error::InvalidInput)?;
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
+        let active: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM auth_users WHERE id = $1 AND state = 'active' FOR SHARE",
+        )
+        .bind(owner_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| Error::Database)?;
+        if active.is_none() {
+            return Err(Error::NotFound);
+        }
+        let next = self
+            .save_owner_blob_in_tx(
+                &mut tx,
+                OwnerBlobKind::Memory,
+                owner_id,
+                json.as_bytes(),
+                expected_revision,
+            )
+            .await?;
+        tx.commit().await.map_err(|_| Error::Database)?;
+        Ok(next)
     }
 
     /// Only synced conversations may reach this method; temporary/local data is
@@ -661,4 +964,52 @@ fn share_digest(token: &str) -> Result<[u8; 32], Error> {
     hash.update(b"chat-share-token-v1:");
     hash.update(token.as_bytes());
     Ok(hash.finalize().into())
+}
+fn dream_config_from_row(row: &sqlx::postgres::PgRow) -> DreamConfigRecord {
+    DreamConfigRecord {
+        owner_id: row.get("owner_id"),
+        enabled: row.get("enabled"),
+        interval_seconds: row.get("interval_seconds"),
+        next_due_unix: row.get("next_due_unix"),
+        last_run_unix: row.get("last_run_unix"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn validation_rejects_invalid_revisions_intervals_and_limits_before_db() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+            .unwrap();
+        let auth = Registration::new(pool.clone(), [1u8; 32]);
+        let store = Store::new(pool, auth, [2u8; 32]);
+
+        assert_eq!(
+            store.delete_memory("tok", Some(-1)).await,
+            Err(Error::InvalidInput)
+        );
+        assert_eq!(
+            store.delete_skills("tok", Some(-1)).await,
+            Err(Error::InvalidInput)
+        );
+        assert_eq!(
+            store.set_dream_config("tok", true, 59).await.err(),
+            Some(Error::InvalidInput)
+        );
+        assert_eq!(
+            store.set_dream_config("tok", true, 31_536_001).await.err(),
+            Some(Error::InvalidInput)
+        );
+        assert_eq!(
+            store.list_due_dream_owners(0).await.err(),
+            Some(Error::InvalidInput)
+        );
+        assert_eq!(
+            store.list_due_dream_owners(1001).await.err(),
+            Some(Error::InvalidInput)
+        );
+    }
 }

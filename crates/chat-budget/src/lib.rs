@@ -59,6 +59,10 @@ impl Ledger {
             .execute(&self.pool)
             .await
             .map_err(|_| Error::Database)?;
+        sqlx::raw_sql(include_str!("../migrations/0002_auto_budget.sql"))
+            .execute(&self.pool)
+            .await
+            .map_err(|_| Error::Database)?;
         Ok(())
     }
     /// Local administration only. Lowering a limit below current commitments is
@@ -75,6 +79,80 @@ impl Ledger {
         }
         sqlx::query("INSERT INTO budget_accounts (account_id, limit_microusd) VALUES ($1, $2) ON CONFLICT (account_id) DO UPDATE SET limit_microusd = EXCLUDED.limit_microusd")
             .bind(account).bind(limit).execute(&self.pool).await.map_err(|_| Error::Database)?;
+        Ok(())
+    }
+    /// Auto-provision `user:<uuid>` with `default_limit_microusd` if absent.
+    /// Existing user accounts keep their configured limits and balances.
+    pub async fn ensure_user_account(
+        &self,
+        user_id: Uuid,
+        default_limit_microusd: i64,
+    ) -> Result<(), Error> {
+        if default_limit_microusd < 0 {
+            return Err(Error::InvalidAmount);
+        }
+        sqlx::query(
+            "INSERT INTO budget_accounts (account_id, limit_microusd)
+             VALUES ($1, $2)
+             ON CONFLICT (account_id) DO NOTHING",
+        )
+        .bind(user_account(user_id))
+        .bind(default_limit_microusd)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| Error::Database)?;
+        Ok(())
+    }
+    /// Configure the default user limit stored on the global `"service"` row.
+    pub async fn set_default_user_limit(&self, limit_microusd: i64) -> Result<(), Error> {
+        if limit_microusd < 0 {
+            return Err(Error::InvalidAmount);
+        }
+        sqlx::query(
+            "INSERT INTO budget_accounts (account_id, limit_microusd, default_user_limit_microusd)
+             VALUES ($1, 0, $2)
+             ON CONFLICT (account_id) DO UPDATE
+             SET default_user_limit_microusd = EXCLUDED.default_user_limit_microusd",
+        )
+        .bind(SERVICE)
+        .bind(limit_microusd)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| Error::Database)?;
+        Ok(())
+    }
+    pub async fn default_user_limit(&self) -> Result<Option<i64>, Error> {
+        let value: Option<Option<i64>> = sqlx::query_scalar(
+            "SELECT default_user_limit_microusd FROM budget_accounts WHERE account_id = $1",
+        )
+        .bind(SERVICE)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| Error::Database)?;
+        Ok(value.flatten())
+    }
+    pub async fn set_service_period(&self, period_days: i32) -> Result<(), Error> {
+        self.set_period(SERVICE, period_days).await
+    }
+    pub async fn set_user_period(&self, user: Uuid, period_days: i32) -> Result<(), Error> {
+        self.set_period(&user_account(user), period_days).await
+    }
+    async fn set_period(&self, account: &str, period_days: i32) -> Result<(), Error> {
+        if period_days < 0 {
+            return Err(Error::InvalidAmount);
+        }
+        let updated = sqlx::query(
+            "UPDATE budget_accounts SET period_days = $1 WHERE account_id = $2",
+        )
+        .bind(period_days)
+        .bind(account)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| Error::Database)?
+        .rows_affected();
+        if updated != 1 {
+            return Err(Error::MissingAccount);
+        }
         Ok(())
     }
     pub async fn service_balance(&self) -> Result<Balance, Error> {
@@ -204,6 +282,7 @@ impl Ledger {
                 return Err(Error::PromptUnsettled);
             }
         }
+        roll_period_if_elapsed(tx, user).await?;
         // Check both locked accounts before modifying either. A caller of the
         // shared-transaction API may still commit after an ordinary denial;
         // such a commit must not leave an orphaned service reservation.
@@ -273,7 +352,14 @@ impl Ledger {
     }
     /// Only call before dispatch, once the caller knows no paid call was made.
     pub async fn release_before_dispatch(&self, request: Uuid, user: Uuid) -> Result<(), Error> {
-        self.finish(request, user, None).await
+        self.finish(request, user, FinishMode::ReleaseBeforeDispatch)
+            .await
+    }
+    /// Release a `'reserved'` or `'in_flight'` reservation when a provider call
+    /// failed deterministically before dispatch or billing occurred.
+    pub async fn release_on_failure(&self, request_id: Uuid, user_id: Uuid) -> Result<(), Error> {
+        self.finish(request_id, user_id, FinishMode::ReleaseOnFailure)
+            .await
     }
     /// Reconcile confirmed cost. A cost above the bound is still recorded: the
     /// account can exceed its limit and future reservations are then denied.
@@ -286,9 +372,19 @@ impl Ledger {
         if actual_microusd < 0 {
             return Err(Error::InvalidAmount);
         }
-        self.finish(request, user, Some(actual_microusd)).await
+        self.finish(request, user, FinishMode::Settle(actual_microusd))
+            .await
     }
-    async fn finish(&self, request: Uuid, user: Uuid, actual: Option<i64>) -> Result<(), Error> {
+    /// Atomically settle both `"service"` and `"user:<uuid>"` from computed API usage.
+    pub async fn settle_auto(
+        &self,
+        request_id: Uuid,
+        user_id: Uuid,
+        actual_microusd: i64,
+    ) -> Result<(), Error> {
+        self.settle(request_id, user_id, actual_microusd).await
+    }
+    async fn finish(&self, request: Uuid, user: Uuid, mode: FinishMode) -> Result<(), Error> {
         let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
         // Every operation acquiring both account rows uses this same order.
         lock_accounts(&mut tx, user).await?;
@@ -297,16 +393,33 @@ impl Ledger {
         let state: String = row.get(0);
         let reserved: i64 = row.get(1);
         let previous: Option<i64> = row.get(2);
-        if state == "settled" && actual.is_some() {
-            return if previous == actual {
-                Ok(())
-            } else {
-                Err(Error::ConflictingSettlement)
-            };
-        }
-        if (actual.is_some() && state != "in_flight") || (actual.is_none() && state != "reserved") {
-            return Err(Error::InvalidState);
-        }
+        let actual = match mode {
+            FinishMode::Settle(amount) => {
+                if state == "settled" {
+                    return if previous == Some(amount) {
+                        Ok(())
+                    } else {
+                        Err(Error::ConflictingSettlement)
+                    };
+                }
+                if state != "in_flight" {
+                    return Err(Error::InvalidState);
+                }
+                Some(amount)
+            }
+            FinishMode::ReleaseBeforeDispatch => {
+                if state != "reserved" {
+                    return Err(Error::InvalidState);
+                }
+                None
+            }
+            FinishMode::ReleaseOnFailure => {
+                if state != "reserved" && state != "in_flight" {
+                    return Err(Error::InvalidState);
+                }
+                None
+            }
+        };
         for account in [SERVICE.to_owned(), user_account(user)] {
             let changed = sqlx::query("UPDATE budget_accounts SET reserved_microusd = reserved_microusd - $1, spent_microusd = spent_microusd + $2 WHERE account_id = $3 AND reserved_microusd >= $1")
                 .bind(reserved).bind(actual.unwrap_or(0)).bind(account).execute(&mut *tx).await.map_err(|_| Error::Database)?.rows_affected();
@@ -319,13 +432,60 @@ impl Ledger {
         } else {
             "released"
         };
-        sqlx::query("UPDATE budget_reservations SET state = $1, actual_microusd = $2, updated_at = now() WHERE request_id = $3")
+        sqlx::query("UPDATE budget_reservations SET state = $1, actual_microusd = $2, updated_at = clock_timestamp() WHERE request_id = $3")
             .bind(new_state).bind(actual).bind(request).execute(&mut *tx).await.map_err(|_| Error::Database)?;
         tx.commit().await.map_err(|_| Error::Database)
     }
 }
+#[derive(Clone, Copy)]
+enum FinishMode {
+    ReleaseBeforeDispatch,
+    ReleaseOnFailure,
+    Settle(i64),
+}
 fn user_account(user: Uuid) -> String {
     format!("user:{user}")
+}
+async fn roll_period_if_elapsed(
+    tx: &mut Transaction<'_, Postgres>,
+    user: Uuid,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE budget_accounts
+         SET spent_microusd = 0,
+             period_start = clock_timestamp()
+         WHERE account_id = $1
+           AND period_days > 0
+           AND clock_timestamp() >= period_start + make_interval(days => period_days)
+           AND reserved_microusd = 0
+           AND NOT EXISTS (
+               SELECT 1 FROM budget_reservations
+               WHERE state IN ('reserved', 'in_flight')
+           )",
+    )
+    .bind(SERVICE)
+    .execute(&mut **tx)
+    .await
+    .map_err(|_| Error::Database)?;
+    sqlx::query(
+        "UPDATE budget_accounts
+         SET spent_microusd = 0,
+             period_start = clock_timestamp()
+         WHERE account_id = $1
+           AND period_days > 0
+           AND clock_timestamp() >= period_start + make_interval(days => period_days)
+           AND reserved_microusd = 0
+           AND NOT EXISTS (
+               SELECT 1 FROM budget_reservations
+               WHERE user_id = $2 AND state IN ('reserved', 'in_flight')
+           )",
+    )
+    .bind(user_account(user))
+    .bind(user)
+    .execute(&mut **tx)
+    .await
+    .map_err(|_| Error::Database)?;
+    Ok(())
 }
 async fn lock_accounts(tx: &mut Transaction<'_, Postgres>, user: Uuid) -> Result<(), Error> {
     for id in [SERVICE.to_owned(), user_account(user)] {
@@ -424,5 +584,37 @@ impl Ledger {
             .await
             .map_err(DispatchError::DispatchMark)?;
         call().await.map_err(|_| DispatchError::UnknownOutcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn negative_limits_periods_and_settlements_fail_closed_before_db() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+            .unwrap();
+        let ledger = Ledger::new(pool);
+        let user = Uuid::new_v4();
+        let req = Uuid::new_v4();
+        assert_eq!(
+            ledger.ensure_user_account(user, -1).await,
+            Err(Error::InvalidAmount)
+        );
+        assert_eq!(
+            ledger.set_default_user_limit(-1).await,
+            Err(Error::InvalidAmount)
+        );
+        assert_eq!(ledger.set_service_period(-1).await, Err(Error::InvalidAmount));
+        assert_eq!(
+            ledger.set_user_period(user, -5).await,
+            Err(Error::InvalidAmount)
+        );
+        assert_eq!(
+            ledger.settle_auto(req, user, -10).await,
+            Err(Error::InvalidAmount)
+        );
     }
 }

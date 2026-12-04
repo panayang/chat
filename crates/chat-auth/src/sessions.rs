@@ -1,11 +1,8 @@
 //! Password -> one-time TOTP challenge -> short-lived, revocable sessions.
 //! Per-account limits here do not replace IP/global throttles at the network edge.
 use super::{
-    Error, NONCE_SIZE, Registration, digest, hash_password, token, verify_password, verify_totp,
-};
-use chacha20poly1305::{
-    XChaCha20Poly1305, XNonce,
-    aead::{Aead, KeyInit, Payload},
+    Error, Registration, decrypt_totp_secret, digest, hash_password, token, verify_password,
+    verify_totp,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -18,6 +15,8 @@ pub struct SessionToken {
     pub id: Uuid,
     pub token: Zeroizing<String>,
 }
+pub type Session = SessionToken;
+pub type SessionManager = Registration;
 #[derive(Debug)]
 pub struct SessionInfo {
     pub id: Uuid,
@@ -47,29 +46,32 @@ impl Registration {
         cert_der: &[u8],
         device_label: &str,
     ) -> Result<SessionToken, Error> {
+        self.login_with_piv_with_crl(cert_der, None, device_label)
+            .await
+    }
+
+    pub async fn login_with_piv_with_crl(
+        &self,
+        cert_der: &[u8],
+        crl_der: Option<&[u8]>,
+        device_label: &str,
+    ) -> Result<SessionToken, Error> {
         if device_label.trim().is_empty()
             || device_label.len() > 100
             || device_label.chars().any(char::is_control)
         {
             return Err(Error::InvalidInput);
         }
-        let user = crate::piv::verify_peer_certificate(&self.pool, cert_der)
-            .await
-            .map_err(|_| Error::InvalidCredentials)?;
         let value = token()?;
         let session_hash = digest(b"chat-session-v1:", &value)?;
         let id = Uuid::new_v4();
         let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
-        let active: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM auth_users WHERE id=$1 AND state='active' FOR UPDATE",
-        )
-        .bind(user)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|_| Error::Database)?;
-        if active.is_none() {
-            return Err(Error::InvalidCredentials);
-        }
+        let user = crate::piv::verify_peer_certificate_in_tx(&mut tx, cert_der, crl_der)
+            .await
+            .map_err(|err| match err {
+                crate::piv::PivError::Database => Error::Database,
+                _ => Error::InvalidCredentials,
+            })?;
         sqlx::query("INSERT INTO auth_sessions (id,user_id,digest,device_label,expires_at) VALUES ($1,$2,$3,$4,clock_timestamp()+interval '8 hours')")
             .bind(id)
             .bind(user)
@@ -217,22 +219,7 @@ impl Registration {
             tx.commit().await.map_err(|_| Error::Database)?;
             return Err(Error::InvalidCredentials);
         };
-        if ciphertext.len() < NONCE_SIZE + 16 {
-            return Err(Error::Crypto);
-        }
-        let cipher = XChaCha20Poly1305::new_from_slice(self.encryption_key.as_ref())
-            .map_err(|_| Error::Crypto)?;
-        let secret = Zeroizing::new(
-            cipher
-                .decrypt(
-                    XNonce::from_slice(&ciphertext[..NONCE_SIZE]),
-                    Payload {
-                        msg: &ciphertext[NONCE_SIZE..],
-                        aad: user.as_bytes(),
-                    },
-                )
-                .map_err(|_| Error::Crypto)?,
-        );
+        let secret = decrypt_totp_secret(&self.encryption_key, user, &ciphertext)?;
         let now: i64 = row.get("unix_seconds");
         let last: Option<i64> = row.get("last_totp_counter");
         let counter = match verify_totp(
@@ -272,12 +259,11 @@ impl Registration {
         Ok(SessionToken { id, token: value })
     }
 
-    /// Lock and validate a session within the caller's data transaction. The
-    /// transaction must finish promptly and must not contain external calls.
-    pub async fn lock_session(
+    async fn lock_session_inner(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         value: &str,
+        exclusive_user: bool,
     ) -> Result<(Uuid, Uuid), Error> {
         let hash = digest(b"chat-session-v1:", value).map_err(|_| Error::InvalidCredentials)?;
         // All authorized transactions lock the account before the session.
@@ -289,13 +275,16 @@ impl Registration {
                 .await
                 .map_err(|_| Error::Database)?;
         let user = user.ok_or(Error::InvalidCredentials)?;
-        let active: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM auth_users WHERE id=$1 AND state='active' FOR SHARE",
-        )
-        .bind(user)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|_| Error::Database)?;
+        let user_query = if exclusive_user {
+            "SELECT id FROM auth_users WHERE id=$1 AND state='active' FOR UPDATE"
+        } else {
+            "SELECT id FROM auth_users WHERE id=$1 AND state='active' FOR SHARE"
+        };
+        let active: Option<Uuid> = sqlx::query_scalar(user_query)
+            .bind(user)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|_| Error::Database)?;
         if active.is_none() {
             return Err(Error::InvalidCredentials);
         }
@@ -309,14 +298,79 @@ impl Registration {
             .map_err(|_| Error::Database)?;
         let row = sqlx::query("SELECT s.id,s.user_id FROM auth_sessions s WHERE s.digest=$1 AND s.user_id=$2 AND s.revoked_at IS NULL AND s.expires_at > clock_timestamp() AND s.last_seen_at > clock_timestamp()-interval '30 minutes'")
             .bind(hash.as_slice()).bind(user).fetch_optional(&mut **tx).await.map_err(|_| Error::Database)?.ok_or(Error::InvalidCredentials)?;
-        let id: Uuid = row.get(0);
-        let user: Uuid = row.get(1);
+        Ok((row.get(0), row.get(1)))
+    }
+
+    pub(crate) async fn lock_session_exclusive(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        value: &str,
+    ) -> Result<(Uuid, Uuid), Error> {
+        let (id, user) = self.lock_session_inner(tx, value, true).await?;
         sqlx::query("UPDATE auth_sessions SET last_seen_at=clock_timestamp() WHERE id=$1")
             .bind(id)
             .execute(&mut **tx)
             .await
             .map_err(|_| Error::Database)?;
         Ok((id, user))
+    }
+
+    /// Lock and validate a session within the caller's data transaction. The
+    /// transaction must finish promptly and must not contain external calls.
+    pub async fn lock_session(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        value: &str,
+    ) -> Result<(Uuid, Uuid), Error> {
+        let (id, user) = self.lock_session_inner(tx, value, false).await?;
+        sqlx::query("UPDATE auth_sessions SET last_seen_at=clock_timestamp() WHERE id=$1")
+            .bind(id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|_| Error::Database)?;
+        Ok((id, user))
+    }
+
+    /// Atomically revoke the current session and issue a fresh 256-bit token,
+    /// preserving `user_id`, `device_label`, and the original 8h `expires_at`
+    /// ceiling while resetting the idle timer (`last_seen_at`).
+    pub async fn rotate_session(&self, current_token: &str) -> Result<SessionToken, Error> {
+        let new_value = token()?;
+        let new_hash = digest(b"chat-session-v1:", &new_value)?;
+        let new_id = Uuid::new_v4();
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
+        let (old_id, user) = self.lock_session_inner(&mut tx, current_token, false).await?;
+        let inserted: Option<Uuid> = sqlx::query_scalar(
+            "WITH revoked AS (
+                UPDATE auth_sessions
+                SET revoked_at = clock_timestamp()
+                WHERE id = $1
+                  AND user_id = $2
+                  AND revoked_at IS NULL
+                  AND expires_at > clock_timestamp()
+                  AND last_seen_at > clock_timestamp() - interval '30 minutes'
+                RETURNING id, user_id, device_label, expires_at
+            )
+            INSERT INTO auth_sessions (id, user_id, digest, device_label, created_at, last_seen_at, expires_at, rotated_from)
+            SELECT $3, user_id, $4, device_label, clock_timestamp(), clock_timestamp(), expires_at, id
+            FROM revoked
+            RETURNING id",
+        )
+        .bind(old_id)
+        .bind(user)
+        .bind(new_id)
+        .bind(new_hash.as_slice())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| Error::Database)?;
+        if inserted.is_none() {
+            return Err(Error::InvalidCredentials);
+        }
+        tx.commit().await.map_err(|_| Error::Database)?;
+        Ok(SessionToken {
+            id: new_id,
+            token: new_value,
+        })
     }
 
     /// Validates the opaque session and enforces both absolute and idle expiry.
