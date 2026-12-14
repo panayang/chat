@@ -1,11 +1,45 @@
-/target
+# Rust / Cargo
+target/
+**/*.rs.bk
+
+# Environment & secrets
 .env
+.env.*
+!.env.example
 .local/
 *.key
+*.pem
+*.p12
+*.keystore
+*.jks
+
+# Databases
 *.sqlite3
 *.sqlite3-*
-__pycache__/
-*.pyc
+*.db
+*.db-*
 
+# Python (test scripts)
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Web / Trunk
 /crates/chat-web/dist
 /crates/chat-web/.stage
+/crates/chat-web/pkg
+
+# Android
+*.apk
+*.aab
+
+# Logs & OS / Editor
+*.log
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
